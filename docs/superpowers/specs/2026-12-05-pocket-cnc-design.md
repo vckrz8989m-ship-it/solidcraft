@@ -80,6 +80,37 @@ put it in the App Store once the proof of concept works the way he wants.
   is implemented from the public protocol documentation, and alarm and error wording is
   our own.
 
+### Controller behaviour the design relies on
+
+These come from the public Grbl documentation and from memory, not from a test. Each one
+is confirmed on the grblHAL simulator, and then on the real controller, before the feature
+that leans on it is trusted.
+
+- A feed hold slows to a stop but leaves the spindle, torch or laser output **on** in
+  normal mode. In laser mode (`$32=1`) the firmware turns the output off during a hold
+  and restores it on resume.
+- An `M5` sent during a hold is not carried out until after resume. The only way to turn
+  the output off in a hold is the real-time spindle-stop command, accepted only once
+  motion has stopped. On resume the firmware restores the output itself, and the sender
+  cannot insert a pierce delay before the moves already planned.
+- A soft reset turns the output off at once and clears everything queued. A reset while
+  moving loses position (alarm 3) and the machine must be homed again.
+- A feed hold is ignored during homing. A feed hold during a jog cancels the jog and
+  returns to Idle, not Hold.
+- After an `error:` reply the controller carries on with the lines it already has.
+- In normal mode a change of spindle state (`M3`, `M5`) waits for motion to finish first,
+  so a plasma program already pauses for an instant at every torch on and off.
+- In laser mode `M3` only powers the output while a cutting-move mode (`G1`, `G2`, `G3`)
+  is active.
+- Leaving check mode resets the controller, which clears temporary offsets. Check mode
+  does not test travel.
+- Classic Grbl 1.1 does not report whether it has been homed.
+- The travel settings give the size of the bed, not where it sits in machine coordinates;
+  that depends on the homing direction and is only meaningful once homed.
+- On boards that reset when their USB port is opened, reconnecting restarts the
+  controller.
+- With hard limits on, pressing a limit switch by hand raises an alarm.
+
 ## 4. Approaches considered
 
 **A. Web app served from the bridge box. Chosen. [M]**
@@ -150,10 +181,20 @@ Why the rules live on the box: the phone is the unreliable part. Whatever must h
 the phone vanishes (stop jogging, keep the job going, refuse a second controller) is
 enforced by the box, which is wired to the controller.
 
-The app talks to the box through one small client module. That module also presents the
-interface Router CAM's machine panel already expects (`available`, `state`, `cmd`, `jog`,
-`tool`, `pause`, `resume`, `stop`, `preRun`, `run`), so in stages 4 and 5 the copied panel
-attaches without changes to its logic. [C]
+The app talks to the box through one small client module with its own interface. Router
+CAM's machine panel expects a host object with `available`, `state`, `cmd`, `jog`, `tool`,
+`pause`, `resume`, `stop`, `preRun` and `run`; an adapter that presents the client module
+in that shape is written in stage 5, when the panel is copied in, by reading the panel's
+code. Nothing in stages 1 and 2 has to guess that contract. [C]
+
+Where the simulated machine runs: in stages 1 and 2 it runs on the box, behind the same
+"serial port" interface as a real controller, so every rule is exercised the same way.
+The streamer, the checks and the simulated controller are written in `core` without
+box-only calls so that stage 6 can run them inside the app; the in-app stand-in for the
+box is stage 6 work. [C]
+
+The machine list on a box shows that box's real machine and its simulated machine. Other
+boxes are plain links to their own addresses (`router.local`), each paired separately. [C]
 
 ### The box
 
@@ -164,10 +205,13 @@ attaches without changes to its logic. [C]
   it by that name. [C]
 - It joins the shop Wi-Fi. Wi-Fi details are entered when the card is written. Running as
   its own hotspot for a shop with poor Wi-Fi is a later option, not built now. [C]
-- The server starts at boot and reconnects to the controller by itself.
-- Connection to the controller: USB serial first. A network address (Telnet or
-  WebSocket) is also accepted, so controllers that already have Ethernet or Wi-Fi work
-  through the same box. [C]
+- The server starts at boot, opens the controller's port once and keeps it open. If the
+  link drops while idle it reconnects by itself. If it drops during a job, the job is
+  marked failed and is never resumed automatically, because reconnecting can restart the
+  controller.
+- Connection to the controller is USB serial. The connection sits behind one small
+  interface so a network address (Telnet or WebSocket, for controllers with Ethernet or
+  Wi-Fi) can be added later; that is not part of stages 1 and 2. [C]
 
 ## 7. Machine profiles
 
@@ -181,7 +225,10 @@ corrects the rest. [C]
 | Type | router, plasma, laser | laser mode setting hints at it | Picks wording, tests, checklist. |
 | Z control | off, on (later: height control) | no | Off hides Z jog and Z zero, and the box refuses any program or command containing a Z word. [M] |
 | Homing | off, on | yes (`$22`), can be overridden | Off hides Home. |
-| Travel | X, Y, Z in mm | yes (`$130` to `$132`) | Bed outline, bounds checks. |
+| Homing corner | which corner is home | yes (`$23`), can be overridden | Places the bed in machine coordinates. |
+| Travel | X, Y, Z in mm | yes (`$130` to `$132`) | Bed size. Used for the outline, jog limits and bounds checks only once homed. |
+| Laser mode | off, on | yes (`$32`) | Decides how test fire and Pause behave. A plasma profile with laser mode on gets a warning: GRBL Plasma CAM expects it off. |
+| Full-power value | number | yes (`$30`) | What `S` value means fully on. |
 | Units shown | inch, mm | no | Display only. The wire is always mm. |
 | Fire on / fire off | command text | no | Defaults by type. Plasma: `M3 S1000` and `M5`, as GRBL Plasma CAM writes today. |
 | Test-fire length | seconds | no | Capped at 2 s. |
@@ -189,8 +236,13 @@ corrects the rest. [C]
 | Baud rate | number | no | 115200 unless told otherwise. |
 
 Mark's plasma table: type plasma, Z control off (the Z axis is moved by hand), homing on
-(limit switches are fitted). [M] Its controller board, firmware version and baud rate are
-[?] and are read at the first connection.
+(limit switches are fitted). [M] Its controller board, firmware version, baud rate, laser
+mode setting and whether it restarts when its USB port is opened are [?] and are read at
+the first connection, before any feature that depends on them is built for that table.
+
+"Homed" is tracked by the box: set when a homing cycle it started finishes, and cleared
+by an alarm, a reset, a reconnection or the box's own restart. Firmware that reports it
+is believed instead. [C]
 
 ## 8. Stage 1: box and control
 
@@ -248,17 +300,26 @@ type) follows the dark style of Mark's operator-screen mockup. [C]
   heard for more than one second greys its numbers, shows their age, and disables every
   button except Stop.
 - **Hold-jog deadman.** While a finger is down the app sends a "still held" message every
-  100 ms. The box starts one long jog move, limited to the machine's travel when that is
-  known, and cancels it the moment the finger lifts, the messages stop for 300 ms, or the
-  phone's connection closes. The cancel goes down the wire, so a Wi-Fi drop stops the
-  machine.
-- **Stop** sends a feed hold, waits for motion to end, then resets the controller, which
-  also turns the torch or spindle output off. If motion has not ended within two seconds
-  it resets anyway and says position may be lost.
-- **Test fire** is sent as one sequence the controller times itself (fire on, dwell, fire
-  off), so the torch goes off even if the box or phone dies mid-pulse. A laser profile
-  uses a low power the person has set, and the laser sequence must be proven on the
-  simulator and then at minimum power before it is trusted.
+  100 ms. The box feeds the controller short jog moves, topping them up while the finger
+  stays down, and sends a jog cancel the moment the finger lifts, the messages stop for
+  300 ms, or the phone's connection closes. A Wi-Fi drop therefore stops the machine at
+  once, and if the box itself dies the machine stops at the end of a short move. Moves
+  are kept inside the bed when the machine is homed.
+- **Stop** depends on what the machine is doing: [C]
+  - *Fire is on (plasma or laser cutting), or homing:* reset at once. The torch goes off
+    immediately. Position is lost and the machine must be homed again; the app says so.
+  - *Otherwise:* feed hold, wait for motion to end (Hold, or Idle after a jog), then
+    reset, which keeps position. If motion has not ended within two seconds it resets
+    anyway and says position may be lost. On a router the spindle keeps turning until
+    the reset.
+- **Test fire** is one sequence the controller times itself (fire on, dwell, fire off),
+  sent in a single write so the output goes off even if the box or phone dies mid-pulse.
+  The sequence depends on laser mode: with it on, a cutting-move mode has to be set first
+  or nothing fires. A laser profile uses a low power the person has set. Each variant is
+  proven on the simulator, then with the torch's power off or the laser at minimum,
+  before it is trusted.
+- **Inputs test.** With hard limits on, pressing a limit switch raises an alarm. The
+  screen says this before the test and offers Unlock afterwards.
 - **Alarms and errors** are shown with our own plain-English wording, the code beside it,
   and what to do next. Unknown codes show the code and the controller's own text.
 
@@ -272,7 +333,8 @@ type) follows the dark style of Mark's operator-screen mockup. [C]
   head is now.
 - **Frame:** the head traces the program's outer rectangle with the torch or spindle off.
 - **Check:** the controller reads the whole program in its check mode without moving, and
-  any refused line is listed.
+  any refused line is listed. It does not test travel; the box's own fit check does that.
+  Part zero is always set with `G10 L20`, which survives the reset that ends check mode.
 - **Go:** after the box's own checks pass and the checklist is ticked, press and hold.
 - While running: line count, percent, time left, the current state, Pause, Resume, Stop.
 
@@ -281,8 +343,8 @@ type) follows the dark style of Mark's operator-screen mockup. [C]
 A failed check blocks Go and says why. [C]
 
 - The controller is connected, idle, not in alarm, and homed if the profile has homing.
-- The program fits inside the machine's travel from the current part zero, when travel
-  is known.
+- The program fits inside the bed from the current part zero. This runs only when the
+  machine is homed; otherwise the screen says the fit was not checked.
 - The program has no Z words if Z control is off.
 - The program's units and distance mode are stated.
 - For plasma and laser: fire-off appears after every fire-on, and no rapid move happens
@@ -303,14 +365,24 @@ protection on. All boxes must be ticked for Go to arm.
   continues, and the phone picks up the live state when it returns. The profile has a
   switch to pause instead when the controlling phone has been gone for a set time;
   default is to continue. [C]
-- **Any refused line stops the job:** feed hold, fire off, and the line is shown.
-- **Pause** sends a feed hold. On plasma and laser profiles it also turns the fire output
-  off once motion has stopped, because a held torch otherwise keeps burning in one spot.
-- **Resume** continues from the hold. On plasma the torch must re-fire and pierce before
-  moving on, and the cut at that spot will be poor. Whether this works acceptably on
-  Mark's table is [?]; until it is proven there, plasma shows Resume with a warning and
-  Stop as the recommended choice.
+- **Any refused line ends the job as a Stop** (above), and the line is shown. The
+  controller would otherwise carry on with the lines it already holds.
+- **Pause and Resume depend on the machine type:**
+  - *Router:* Pause is a feed hold; the spindle keeps turning and the screen says so.
+    Resume continues.
+  - *Laser (laser mode on):* Pause is a feed hold; the firmware turns the laser off and
+    restores it on Resume.
+  - *Plasma:* **Pause finishes the cut in progress, then waits.** [C, needs Mark's
+    agreement] A torch held still burns a hole, and after a mid-cut pause the firmware
+    cannot pierce again before moving. So the box never sends past the next torch-off
+    while a pause is pending: the torch completes the current cut, goes off, and the
+    head waits there. Resume carries on with the next pierce, clean. The screen shows
+    "Pausing after this cut". To halt immediately, press Stop. This costs nothing in
+    normal running, because the controller already settles at every torch on and off.
 - **Stop** is as in stage 1 and ends the job.
+- **If the box loses the controller mid-job** the controller finishes the few moves it
+  holds and stops, possibly with the torch still on. Software cannot fix that; it is one
+  reason a physical stop that cuts torch power is required.
 - **Time left** comes from the program's feeds and distances. It is an estimate.
 
 ## 10. Safety rules
@@ -321,9 +393,11 @@ These are requirements, not suggestions. The box enforces each one that it can.
    and not objected to]
 2. **Pause and Stop work from any paired device.** Everything that starts motion or fire
    needs control. [C]
-3. **One device holds control at a time.** Others watch. Control is taken with a button;
-   if another device holds it, that device must release it, or have been disconnected for
-   30 seconds. Never during a running job, when only the holder or nobody has control. [C]
+3. **One device holds control at a time.** Others watch. Control is taken with a button.
+   If another device holds it, that device must release it or have been disconnected for
+   30 seconds; the same rule applies whether a job is idle, running or paused. So a job
+   whose phone has died can be paused or stopped by any paired device at once, and
+   resumed by another device after 30 seconds. [C]
 4. **Devices are paired once** with a code set when the box is set up. Unpaired devices
    get nothing, not even a view. [C]
 5. **Continuous motion only while a finger is held.** Step moves are bounded by the chosen
@@ -345,6 +419,13 @@ Very little; these stages are mostly new code. Copied in, originals untouched:
 - Router CAM's G-code parser as the starting point for `core`'s reader, if it lifts out
   cleanly; otherwise a fresh one. Builder's choice.
 - The look of the operator-screen mockup.
+
+The originals are Mark's claude.ai artifacts: GRBL Plasma CAM
+(`0386e22d-4882-4427-b23d-fc2826c5bf47`), Router CAM
+(`9c473bd1-97c8-469e-b4e1-116434f9fad7`, machine panel near the comment "machine panel:
+only shows when a host program provides window.__machine"), Pocket Drafter
+(`834f8e1e-1589-4ec2-a962-c465b6fc6c09`), and the Router operator screen mockup
+(`43c967a4-6b18-4d2c-b8b0-c449e62ce9f1`). They are read, never republished.
 
 The large reuse (Pocket Drafter's drawing screen, Router CAM's engine and machine panel,
 Plasma CAM's kerf and lead-in logic) happens in stages 3 to 5.
@@ -378,6 +459,13 @@ stages 1 to 5.
 - Then by hand, in this order: grblHAL simulator; plasma table, torch power off; plasma
   table live.
 
+### What "done" means for stages 1 and 2
+
+Proven on the simulated machine, the grblHAL simulator, and Mark's plasma table with
+whatever firmware it turns out to run. Classic Grbl 1.1 and grblHAL over USB are in.
+FluidNC and network-attached controllers are designed for but wait until there is
+hardware to prove them on. [C]
+
 ## 14. Left to the builder
 
 - File layout, message formats, port numbers.
@@ -391,11 +479,14 @@ stages 1 to 5.
 
 - **Where the code lives.** It cannot live in the SolidCraft repository (application code
   there is Rust only). It needs a repository of its own, which needs Mark's go-ahead.
-- **The plasma table's controller:** board, firmware version, baud rate. Read at first
-  connection.
-- **How the torch is physically fired.** Recorded in Mark's vault, which could not be
-  reached while writing this. It does not change the app; it matters for the safety notes.
-- **Plasma pause and resume** behaviour on the real table.
+- **The plasma table's controller:** board, firmware version, baud rate, its `$$`
+  settings (laser mode `$32`, full-power value `$30`, homing `$22` and `$23`), and
+  whether opening the USB port restarts it. Read at first connection, or sooner if Mark
+  has a saved copy of the settings.
+- **How the torch is physically fired:** which output drives it and through what. It is
+  recorded in Mark's vault, which could not be reached while writing this. Together with
+  the settings above it decides which test-fire and Pause variant the table uses.
+- **Plasma Pause as "finish this cut, then wait"** needs Mark's agreement.
 - **Shop Wi-Fi reliability** at the machines.
 - **The name.**
 - **Cut Pilot's home** once the box replaces the laptop at the router (stage 5).
