@@ -8,7 +8,7 @@ use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_cam::router::auto::{PartCut, Pocket, ThreadedHole, Threading, plan_part_threaded, round_holes};
 use solidcraft_cam::router::feeds::{CutKind, FeedRequest, Material, Tier, recipe};
 use solidcraft_cam::router::solid::{SolidCut, block, plan_solid};
-use solidcraft_cam::router::steel::{MARGIN as STOCK_MARGIN, SteelCut, Stock, plan_steel};
+use solidcraft_cam::router::steel::{Flip, MARGIN as STOCK_MARGIN, SteelCut, Stock, plan_steel};
 use solidcraft_cam::router::threads::{THREADS, find as find_thread};
 use solidcraft_cam::router::{Issue, MachineProfile, Severity, check_program, check_text, check_travel};
 use solidcraft_cam::{
@@ -16,8 +16,8 @@ use solidcraft_cam::{
     readback,
 };
 use solidcraft_doc::cam::{
-    CamContourParams, CamCut, CamFaceRef, CamGeometry, CamOperation, CamPartPocket, CamPartStock, CamPartThread, CamPocketParams, CamSettings,
-    CamSetup, CamSide, CamStockShape, MAX_OPS, MAX_PART_THREADS, MAX_SETUPS, MAX_TOOLS, PolygonRegion, StockBox, WcsOriginMode,
+    CamContourParams, CamCut, CamFaceRef, CamGeometry, CamOperation, CamPartFlip, CamPartPocket, CamPartStock, CamPartThread, CamPocketParams,
+    CamSettings, CamSetup, CamSide, CamStockShape, MAX_OPS, MAX_PART_THREADS, MAX_SETUPS, MAX_TOOLS, PolygonRegion, StockBox, WcsOriginMode,
     default_contour_params, default_cut, default_pocket_params,
 };
 use solidcraft_doc::expr::Kind;
@@ -82,21 +82,28 @@ pub static COMMANDS: &[CommandSpec] = &[
          thread_fit? (added to the threads' major diameter, -0.2 to 0.5 mm, default 0: above 0 loosens them); \
          stock?: {kind: blank, allowance? (left on every edge of the part's own shape, default 2 mm)} | {kind: block, size: [x, y] \
          (a rectangle centred on the part)}, either with drilled? (the diameter of the holes drilled first at the centres of round \
-         openings): what a steel part is cut from (steel only, and steel's default is a blank; steel has no hold, pockets or threads); \
+         openings) and flip?: {pin_diameter, pins?: [[x, y], [x, y]]} (cut from both sides when the cutter's flutes do not reach \
+         through: the part is turned over left to right on two pins of that diameter in two of its round openings, named by their \
+         centres as drawn, else the two farthest apart): what a steel part is cut from (steel only, and steel's default is a blank; \
+         steel has no hold, pockets or threads); \
          name?: the operation's (default the sketch's name); setup?: (default Router, made when missing: work zero at the \
          sketch origin, Z 0 on the plate's top); machine?: (default flexihal-router); path?: file the G-code is written to; \
          dry_run?: bool (plan and check only: nothing is kept in the design or written); \
          paths?: bool (also reply paths: [{name, points: [[x, y, z, cutting 1|0]]}] in model coordinates, to draw) → \
          {setup, operation, tool, cuts: [{name, rpm, feed}] in cutting order, issues, extents, gcode, readback, path?, \
          thread?: {name, tool, cuts, issues, extents, gcode, readback, path?}, \
-         outside?: {name, tool, cuts, issues, extents, gcode, readback, path?}, stock?: {kind, min: [x, y], max: [x, y], margin}}. \
+         outside?: {name, tool, cuts, issues, extents, gcode, readback, path?}, stock?: {kind, min: [x, y], max: [x, y], margin}, \
+         stage?, programs?: [{stage, name, tool, cuts, issues, extents, gcode, readback, path?}], pins?: [[x, y], [x, y]]}. \
          One step from a drawn outline to a \
          checked program of that part alone: the part is kept in the setup as cam.op.part would keep it. With threads there are \
          two programs, one a cutter (the thread mill is zeroed anew): the reply's own and `thread`, written with `-1-cut` and \
          `-2-thread` put before the path's extension, both checked before either is written. Steel is cut in narrow side \
          passes only, from the stock told: its openings that have a hole to start in, then its outside, as two programs with \
          the same cutter and zero and a change of hold between them: the reply's own (the openings) and `outside`, written with \
-         `-1-holes` and `-2-outside` before the extension; `stock` is where the stock is to lie in the setup's XY, within `margin`.",
+         `-1-holes` and `-2-outside` before the extension; `stock` is where the stock is to lie in the setup's XY, within `margin`. \
+         Cut from both sides it is five: `-0-pins` (the pins' holes bored in the board at `pins`, with Z zero on the board), \
+         `-1-holes`, `-2-outside`, then turned over `-3-holes-flipped` and `-4-outside-flipped`. The reply's own program is the \
+         first run and says its `stage`; `programs` are those after it, in the order run.",
     ),
     CommandSpec::new("cam.holes", "List Part Holes", holes_cmd).icon("hole").noundo().params(
         "sketch?: id or name (default the newest sketch), with profiles?; faces?; or outer/regions; holes?; setup?: (default Router) → \
@@ -129,8 +136,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          machine-coordinate moves its controller refuses); machine_origin?: [x,y,z] the work zero in machine coordinates \
          (checks travel when the machine's is known); program?: name (default the setup's); \
          tool?: number (only the operations that tool cuts; a setup whose part has threads is posted one cutter at a time, \
-         since the thread mill is zeroed anew); stage?: holes|outside (a steel part's two programs, posted one at a time: \
-         the hold is changed between them); \
+         since the thread mill is zeroed anew); stage?: pins|holes|outside|holes_flipped|outside_flipped (a steel part's \
+         programs, posted one at a time: the hold is changed between them); \
          path?: file the G-code is written to, once it has passed every check → \
          {gcode, extension, post, operations, readback, extents: {min, max} of all motion in work coordinates, \
          machine?, issues?, path?}. G-code is always read back and checked \
@@ -456,7 +463,7 @@ fn part_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(stop) = plan.issues.iter().find(|i| i.severity == Severity::Error) {
         return Err(bad(cmd, stop.message.clone()));
     }
-    let stock_reply = stock_told(&op, plan.steel);
+    let stock_reply = stock_told(&op, plan.steel.as_ref());
     store_op(s, cmd, &setup_name, op)?;
     // Once the part is kept nothing can refuse: its new thread mill is kept with it.
     if let (Some(mill), true) = (mill, new_mill) {
@@ -499,7 +506,7 @@ fn stock_param(cmd: &str, p: &Value, material: Material) -> Result<Option<CamPar
         }
     }
     let Some(stock) = given else {
-        return Ok(Some(CamPartStock { shape: CamStockShape::Blank { allowance: Expr::new("2 mm") }, drilled: None }));
+        return Ok(Some(CamPartStock { shape: CamStockShape::Blank { allowance: Expr::new("2 mm") }, drilled: None, flip: None }));
     };
     if !stock.is_object() {
         return Err(bad(cmd, "`stock` must be {kind: blank, allowance?} or {kind: block, size: [x, y]}, either with drilled?"));
@@ -523,13 +530,35 @@ fn stock_param(cmd: &str, p: &Value, material: Material) -> Result<Option<CamPar
         None => None,
         Some(v) => Some(length(Some(v)).ok_or_else(|| bad(cmd, "`stock.drilled` must be a diameter"))?),
     };
-    Ok(Some(CamPartStock { shape, drilled }))
+    let flip = match stock.get("flip").filter(|v| !v.is_null()) {
+        None => None,
+        Some(flip) if flip.is_object() => {
+            let pin_diameter = length(flip.get("pin_diameter"))
+                .ok_or_else(|| bad(cmd, "`stock.flip.pin_diameter` must be a diameter: that of the two pins the part is turned over on"))?;
+            let pins = match flip.get("pins").filter(|v| !v.is_null()) {
+                None => None,
+                Some(list) => {
+                    let at = |v: Option<&Value>| -> Option<[f64; 2]> {
+                        let at = v?.as_array().filter(|a| a.len() == 2)?;
+                        Some([at.first()?.as_f64()?, at.get(1)?.as_f64()?])
+                    };
+                    match list.as_array().filter(|a| a.len() == 2).map(|a| (at(a.first()), at(a.get(1)))) {
+                        Some((Some(a), Some(b))) => Some([a, b]),
+                        _ => return Err(bad(cmd, "`stock.flip.pins` must be [[x, y], [x, y]]: the centres of two round openings")),
+                    }
+                }
+            };
+            Some(CamPartFlip { pin_diameter, pins })
+        }
+        Some(_) => return Err(bad(cmd, "`stock.flip` must be {pin_diameter, pins?}")),
+    };
+    Ok(Some(CamPartStock { shape, drilled, flip }))
 }
 
 /// Where a steel part's stock is to lie in the setup's XY, as a reply tells it: its kind, its
 /// low and high corners as it was said, and how closely it must be placed.
-fn stock_told(op: &CamOperation, steel: Option<(usize, Option<[Vec2; 2]>)>) -> Option<Value> {
-    let (CamOperation::Part { stock: Some(stock), .. }, Some((_, Some([lo, hi])))) = (op, steel) else { return None };
+fn stock_told(op: &CamOperation, steel: Option<&SteelStages>) -> Option<Value> {
+    let (CamOperation::Part { stock: Some(stock), .. }, Some([lo, hi])) = (op, steel.and_then(|stages| stages.stock)) else { return None };
     let kind = match stock.shape {
         CamStockShape::Blank { .. } => "blank",
         CamStockShape::Block { .. } => "block",
@@ -698,9 +727,29 @@ fn plan_op(
             Some(drilled) => Some(eval_len(s, drilled, "stock.drilled")?),
             None => None,
         };
+        cut.flip = match &stock.flip {
+            Some(flip) => Some(Flip {
+                pins: flip.pins.map(|pins| pins.map(|[x, y]| Vec2::new(x, y))),
+                pin_diameter: eval_len(s, &flip.pin_diameter, "stock.flip.pin_diameter")?,
+            }),
+            None => None,
+        };
         let plan = plan_steel(&regions, tool, &cut, machine).map_err(|e| e.to_string())?;
-        let holes = plan.holes.len();
-        return Ok(named(plan.holes.into_iter().chain(plan.outside).collect(), plan.issues, Some((holes, plan.stock_box))));
+        let flipped = plan.flipped.unwrap_or_default();
+        let (mut operations, mut stages) = (Vec::new(), Vec::new());
+        for (stage, cuts) in [
+            (Stage::Pins, plan.pins),
+            (Stage::Holes, plan.holes),
+            (Stage::Outside, plan.outside),
+            (Stage::HolesFlipped, flipped.holes),
+            (Stage::OutsideFlipped, flipped.outside),
+        ] {
+            if !cuts.is_empty() {
+                stages.push((stage, cuts.len()));
+                operations.extend(cuts);
+            }
+        }
+        return Ok(named(operations, plan.issues, Some(SteelStages { stages, stock: plan.stock_box, pins: plan.pin_places })));
     }
     let mut cut = PartCut::new(*material, eval_len(s, thickness, "thickness")?);
     cut.tier = *tier;
@@ -732,13 +781,12 @@ fn plan_op(
     Ok(named(plan.operations, plan.issues, None))
 }
 
-/// A part's cuts in the order they are made and what is said of them. Of a steel part, also how
-/// many of the cuts are its openings' (its first program; the rest are its outside's) and where
-/// its stock is to lie.
+/// A part's cuts in the order they are made and what is said of them; of a steel part, also
+/// its programs.
 struct PartPlan {
     operations: Vec<Operation>,
     issues: Vec<Issue>,
-    steel: Option<(usize, Option<[Vec2; 2]>)>,
+    steel: Option<SteelStages>,
 }
 
 fn parse_side(cmd: &str, side: &str) -> Result<CamSide> {
@@ -912,13 +960,12 @@ fn post_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             ),
         ));
     }
-    // A steel part's two programs have a change of hold between them.
+    // A steel part's programs have a change of hold between them, or the part is turned over.
     let stage = match p.get("stage") {
         None | Some(Value::Null) => None,
-        Some(v) => match v.as_str() {
-            Some("holes") => Some(false),
-            Some("outside") => Some(true),
-            _ => return Err(bad(cmd, "`stage` must be holes or outside")),
+        Some(v) => match v.as_str().and_then(Stage::named) {
+            Some(stage) => Some(stage),
+            None => return Err(bad(cmd, "`stage` must be pins, holes, outside, holes_flipped or outside_flipped")),
         },
     };
     let machine = match str_(p, "machine") {
@@ -946,24 +993,32 @@ fn post_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                     None => None,
                 };
                 let mut plan = plan_op(s, &setup, op, &tool, mill.as_ref(), m).map_err(|e| bad(cmd, format!("operation `{}`: {e}", op.name())))?;
-                if let Some((holes, _)) = plan.steel
-                    && holes > 0
-                    && holes < plan.operations.len()
+                if let Some(steel) = &plan.steel
+                    && steel.stages.len() > 1
                 {
-                    let outside = plan.operations.split_off(holes);
-                    match stage {
-                        Some(true) => plan.operations = outside,
-                        Some(false) => {}
-                        None => {
-                            return Err(bad(
-                                cmd,
-                                format!(
-                                    "operation `{}` is of steel, cut as two programs with a change of hold between them: post one at a time with `stage` (holes, then outside)",
-                                    op.name()
-                                ),
-                            ));
+                    let keys = steel.stages.iter().map(|(stage, _)| stage.key()).collect::<Vec<_>>().join(", then ");
+                    let Some(wanted) = stage else {
+                        return Err(bad(
+                            cmd,
+                            format!(
+                                "operation `{}` is of steel, cut as {} programs with the hold changed between them: post one at a time with `stage` ({keys})",
+                                op.name(),
+                                steel.stages.len()
+                            ),
+                        ));
+                    };
+                    let mut from = 0;
+                    let mut own = None;
+                    for &(stage, cuts) in &steel.stages {
+                        if stage == wanted {
+                            own = Some((from, cuts));
                         }
+                        from += cuts;
                     }
+                    let Some((from, cuts)) = own else {
+                        return Err(bad(cmd, format!("operation `{}` has no `{}` program: it has {keys}", op.name(), wanted.key())));
+                    };
+                    plan.operations = plan.operations.into_iter().skip(from).take(cuts).collect();
                 }
                 program.operations.extend(plan.operations);
                 planning.extend(plan.issues);
@@ -1184,40 +1239,94 @@ fn cut_out_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let plan = plan_op(s, &setup, &op, &tool, mill.as_ref(), &machine).map_err(|e| bad(cmd, e))?;
     let told =
         |ops: &[Operation]| -> Vec<Value> { ops.iter().map(|o| json!({"name": o.name, "rpm": o.spindle_rpm, "feed": top_feed(&o.path)})).collect() };
-    let stock_reply = stock_told(&op, plan.steel);
-    // A second program where the work is stopped between two lots of cuts. One a cutter: this
-    // machine changes tools by hand, and each cutter is zeroed anew. Of steel, the openings' and
-    // then the outside's, the same cutter's: the hold is changed between them.
+    let stock_reply = stock_told(&op, plan.steel.as_ref());
+    // The programs, in the order run: a new one wherever the work is stopped between two lots of
+    // cuts. One a cutter: this machine changes tools by hand, and each cutter is zeroed anew. Of
+    // steel one a hold, the same cutter's: the hold is changed between them, and a part cut from
+    // both sides is turned over.
+    struct Run {
+        /// What the program is called in the reply: `cut`, `thread`, or a steel part's stage.
+        key: &'static str,
+        /// What is put before the extension of its file when there are several.
+        tag: &'static str,
+        program: Program,
+        issues: Vec<Issue>,
+        tool: Value,
+    }
+    let work_offset = Some(setup.work_offset);
     let steel = plan.steel.is_some();
-    let (cut_ops, thread_ops): (Vec<Operation>, Vec<Operation>) = match plan.steel {
-        Some((holes, _)) if holes > 0 => {
-            let mut first = plan.operations;
-            let second = first.split_off(holes.min(first.len()));
-            (first, second)
+    let mut runs: Vec<Run> = match &plan.steel {
+        Some(stages) => {
+            // A program's name is its file's first line (a comment of at most 80 characters): it
+            // says when the program is run.
+            let alone = stages.stages.len() == 1;
+            let mut ops = plan.operations.into_iter();
+            stages
+                .stages
+                .iter()
+                .map(|&(stage, cuts)| Run {
+                    key: stage.key(),
+                    tag: stage.tag(),
+                    program: Program {
+                        name: if alone { name.clone() } else { stage.title(&name) },
+                        operations: ops.by_ref().take(cuts).collect(),
+                        work_offset,
+                    },
+                    issues: Vec::new(),
+                    tool: json!(tool),
+                })
+                .collect()
         }
-        Some(_) => (plan.operations, Vec::new()),
-        None => plan.operations.into_iter().partition(|o| o.tool.number == tool.number),
+        None => {
+            let (cut_ops, thread_ops): (Vec<Operation>, Vec<Operation>) = plan.operations.into_iter().partition(|o| o.tool.number == tool.number);
+            let mut runs = vec![Run {
+                key: "cut",
+                tag: THREAD_TAGS[0],
+                program: Program { name: name.clone(), operations: cut_ops, work_offset },
+                issues: Vec::new(),
+                tool: json!(tool),
+            }];
+            if !thread_ops.is_empty() {
+                runs.push(Run {
+                    key: "thread",
+                    tag: THREAD_TAGS[1],
+                    program: Program { name: format!("{name} threads: run after the cut file"), operations: thread_ops, work_offset },
+                    issues: Vec::new(),
+                    tool: json!(mill),
+                });
+            }
+            runs
+        }
     };
-    let (thread_issues, issues): (Vec<Issue>, Vec<Issue>) =
-        plan.issues.into_iter().partition(|i| i.at.as_deref().is_some_and(|at| thread_ops.iter().any(|o| o.name == at)));
-    // What the second program is called in the reply, and the two files' tags.
-    let (second_key, tags) = if steel { ("outside", STEEL_TAGS) } else { ("thread", THREAD_TAGS) };
-    // A program's name is its file's first line (a comment of at most 80 characters): what must
-    // have run before it, or must not have.
-    let first_name = if steel && !thread_ops.is_empty() { format!("{name} holes: run before the outside file") } else { name.clone() };
-    let program = Program { name: first_name, operations: cut_ops, work_offset: Some(setup.work_offset) };
-    let threading = (!thread_ops.is_empty()).then(|| Program {
-        name: if steel { format!("{name} outside: run after the holes file") } else { format!("{name} threads: run after the cut file") },
-        operations: thread_ops,
-        work_offset: Some(setup.work_offset),
-    });
-    // The paths in the model, for a front end to draw over the part.
+    // A plan that stopped has no cuts: its one program is empty, and is refused below with why.
+    if runs.is_empty() {
+        runs.push(Run {
+            key: "cut",
+            tag: "",
+            program: Program { name: name.clone(), operations: Vec::new(), work_offset },
+            issues: Vec::new(),
+            tool: json!(tool),
+        });
+    }
+    // What is said of a later program's own cut is told with that program; all else with the first.
+    for issue in plan.issues {
+        let own = runs
+            .iter()
+            .skip(1)
+            .position(|run| issue.at.as_deref().is_some_and(|at| run.program.operations.iter().any(|o| o.name == at)))
+            .map_or(0, |later| later + 1);
+        if let Some(run) = runs.get_mut(own) {
+            run.issues.push(issue);
+        }
+    }
+    // The paths in the model, for a front end to draw over the part: those cut with the part as it
+    // is drawn. A part turned over is cut as its mirror image, and the pins' holes are in the board.
     let paths = if with_paths {
         let frame = work_frame(&setup).map_err(|e| bad(cmd, e))?;
-        let ops: Vec<Value> = program
-            .operations
+        let ops: Vec<Value> = runs
             .iter()
-            .chain(threading.iter().flat_map(|t| &t.operations))
+            .filter(|run| !["pins", "holes_flipped", "outside_flipped"].contains(&run.key))
+            .flat_map(|run| &run.program.operations)
             .map(|o| {
                 let points: Vec<[f64; 4]> = o
                     .path
@@ -1238,28 +1347,37 @@ fn cut_out_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let post = machine.post().map_err(|e| bad(cmd, e.to_string()))?;
     let base = if dry_run { None } else { path_param(cmd, p)? };
     // Every program is written out and checked before any file is.
-    let mut out = write_program(cmd, &program, &post, Some(&machine), issues, None, None)?;
+    let mut replies: Vec<Value> = Vec::with_capacity(runs.len());
+    for (nth, run) in runs.iter_mut().enumerate() {
+        let mut reply = write_program(cmd, &run.program, &post, Some(&machine), std::mem::take(&mut run.issues), None, None)?;
+        reply["cuts"] = json!(told(&run.program.operations));
+        if nth > 0 {
+            reply["name"] = json!(run.program.name);
+            reply["tool"] = run.tool.clone();
+        }
+        if steel {
+            reply["stage"] = json!(run.key);
+        }
+        replies.push(reply);
+    }
+    let mut replies = replies.into_iter();
+    let Some(mut out) = replies.next() else { return Err(bad(cmd, "there is nothing to cut")) };
+    let mut later: Vec<Value> = replies.collect();
     out["setup"] = json!(setup_name);
     out["operation"] = json!(name);
     out["tool"] = json!(tool);
-    out["cuts"] = json!(told(&program.operations));
     if let Some(told) = stock_reply {
         out["stock"] = told;
     }
-    let mut thread_out = match &threading {
-        Some(program) => {
-            let mut reply = write_program(cmd, program, &post, Some(&machine), thread_issues, None, None)?;
-            reply["name"] = json!(program.name);
-            reply["tool"] = if steel { json!(tool) } else { json!(mill) };
-            reply["cuts"] = json!(told(&program.operations));
-            Some(reply)
-        }
-        None => None,
-    };
+    if let Some(places) = plan.steel.as_ref().and_then(|stages| stages.pins) {
+        out["pins"] = json!(places.map(|at| [at.x, at.y]));
+    }
     let mut written: Vec<(String, String)> = Vec::new();
     if let Some(chosen) = base {
-        // A file of the pair chosen again is that pair, not a pair named after it.
-        let base = if thread_out.is_some() { untagged_path(chosen, &tags) } else { chosen.to_string() };
+        let several = !later.is_empty();
+        let tags: Vec<&str> = THREAD_TAGS.iter().copied().chain(Stage::ALL.iter().map(|stage| stage.tag())).collect();
+        // A file of the set chosen again is that set, not a set named after it.
+        let base = if several { untagged_path(chosen, &tags) } else { chosen.to_string() };
         let mut file = |reply: &mut Value, tag: &str| -> Result<()> {
             let file = if tag.is_empty() { base.clone() } else { tagged_path(&base, tag) };
             solidcraft_io::vfs::check(&file).map_err(|e| crate::EngineError::Other(e.to_string()))?;
@@ -1267,18 +1385,17 @@ fn cut_out_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             reply["path"] = json!(file);
             Ok(())
         };
-        match thread_out.as_mut() {
-            Some(reply) => {
-                file(&mut out, tags[0])?;
-                file(reply, tags[1])?;
+        if several {
+            for (reply, run) in std::iter::once(&mut out).chain(later.iter_mut()).zip(&runs) {
+                file(reply, run.tag)?;
             }
-            None => file(&mut out, "")?,
+        } else {
+            file(&mut out, "")?;
         }
         // A program of the part cut another way left beside these would be run with the wrong
         // companion: a thread file in holes this program does not bore, an outside whose
         // openings were never cut, or the reverse. It is said; nothing is deleted.
-        let stale: Vec<String> =
-            std::iter::once(base.clone()).chain(THREAD_TAGS.iter().chain(&STEEL_TAGS).map(|tag| tagged_path(&base, tag))).collect();
+        let stale: Vec<String> = std::iter::once(base.clone()).chain(tags.iter().map(|tag| tagged_path(&base, tag))).collect();
         for old in stale.iter().filter(|f| solidcraft_io::vfs::exists(f) && !written.iter().any(|(w, _)| w == *f)) {
             let file = std::path::Path::new(old).file_name().map_or_else(|| old.clone(), |n| n.to_string_lossy().into_owned());
             let issue = Issue {
@@ -1286,7 +1403,7 @@ fn cut_out_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                 at: Some(name.clone()),
                 message: format!(
                     "{file} is beside {}: an older program of this part, cut another way, which does not go with what is written now. Delete it",
-                    if thread_out.is_some() { "these files" } else { "this file" }
+                    if several { "these files" } else { "this file" }
                 ),
             };
             if let Some(list) = out["issues"].as_array_mut() {
@@ -1297,8 +1414,19 @@ fn cut_out_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     for (file, gcode) in &written {
         solidcraft_io::write_atomic(std::path::Path::new(file), gcode.as_bytes(), false).map_err(|e| crate::EngineError::Other(e.to_string()))?;
     }
-    if let Some(reply) = thread_out {
-        out[second_key] = reply;
+    // The later programs: a thread file as `thread`; a steel part's as `programs`, in the order
+    // run, and the outside of one cut from one side as `outside` too.
+    if steel {
+        if let ([only], [_, second]) = (later.as_slice(), runs.as_slice())
+            && second.key == Stage::Outside.key()
+        {
+            out["outside"] = only.clone();
+        }
+        if !later.is_empty() {
+            out["programs"] = json!(later);
+        }
+    } else if let Some(reply) = later.pop() {
+        out["thread"] = reply;
     }
     if let Some(paths) = paths {
         out["paths"] = json!(paths);
@@ -1374,8 +1502,68 @@ fn cutter_param(s: &Session, cmd: &str, p: &Value, prefix: &str, number: u32, ki
 
 /// What is put before the extension of the two files of a part with threads.
 const THREAD_TAGS: [&str; 2] = ["-1-cut", "-2-thread"];
-/// And of a steel part's: its openings, then its outside.
-const STEEL_TAGS: [&str; 2] = ["-1-holes", "-2-outside"];
+
+/// A steel part's programs, in the order they are run: the hold is changed between them, and
+/// a part cut from both sides is turned over on its pins after its first outside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    /// The pins' holes in the board, before the steel is put down.
+    Pins,
+    Holes,
+    Outside,
+    HolesFlipped,
+    OutsideFlipped,
+}
+
+impl Stage {
+    const ALL: [Stage; 5] = [Stage::Pins, Stage::Holes, Stage::Outside, Stage::HolesFlipped, Stage::OutsideFlipped];
+
+    /// As a reply and `cam.post` name it.
+    fn key(self) -> &'static str {
+        match self {
+            Stage::Pins => "pins",
+            Stage::Holes => "holes",
+            Stage::Outside => "outside",
+            Stage::HolesFlipped => "holes_flipped",
+            Stage::OutsideFlipped => "outside_flipped",
+        }
+    }
+
+    fn named(key: &str) -> Option<Stage> {
+        Stage::ALL.into_iter().find(|stage| stage.key() == key)
+    }
+
+    /// What is put before the extension of its file.
+    fn tag(self) -> &'static str {
+        match self {
+            Stage::Pins => "-0-pins",
+            Stage::Holes => "-1-holes",
+            Stage::Outside => "-2-outside",
+            Stage::HolesFlipped => "-3-holes-flipped",
+            Stage::OutsideFlipped => "-4-outside-flipped",
+        }
+    }
+
+    /// Its program's name, which is its file's first line: when it is run.
+    fn title(self, part: &str) -> String {
+        match self {
+            Stage::Pins => format!("{part} pins: Z zero on the board, before the steel"),
+            Stage::Holes => format!("{part} holes: run before the outside file"),
+            Stage::Outside => format!("{part} outside: run after the holes file"),
+            Stage::HolesFlipped => format!("{part} holes, turned over on the pins"),
+            Stage::OutsideFlipped => format!("{part} outside, turned over: run last"),
+        }
+    }
+}
+
+/// Of a steel part's plan: its programs' stages, each with how many of the plan's cuts are its
+/// own (the cuts are in that order), where its stock is to lie, and where its pins stand.
+#[derive(Clone, Debug)]
+struct SteelStages {
+    stages: Vec<(Stage, usize)>,
+    stock: Option<[Vec2; 2]>,
+    pins: Option<[Vec2; 2]>,
+}
 
 /// `path` without one of `tags` at the end of its name: `part-1-cut.nc` gives `part.nc`.
 fn untagged_path(path: &str, tags: &[&str]) -> String {
@@ -2888,7 +3076,11 @@ mod tests {
         let text = posted["gcode"].as_str().unwrap();
         assert!(text.contains("Opening 1 finish") && !text.contains("Outside"), "{}", text.lines().take(12).collect::<Vec<_>>().join(" / "));
         let wrong = s.execute("cam.post", &json!({"setup": "Router", "stage": "both"})).unwrap_err().to_string();
-        assert!(wrong.contains("`stage` must be holes or outside"), "{wrong}");
+        assert!(wrong.contains("`stage` must be pins, holes, outside"), "{wrong}");
+        // The reply says which program is its own, and lists the one after it.
+        assert_eq!((out["stage"].as_str(), out["programs"].as_array().map(Vec::len)), (Some("holes"), Some(1)));
+        assert_eq!(out["programs"][0]["stage"], "outside");
+        assert!(out["pins"].is_null());
 
         // Steel without a stock told is a blank with 2 mm on every edge; a part with no opening the
         // cutter starts in is one program, with no tag in its file's name.
@@ -2935,5 +3127,108 @@ mod tests {
         assert!(
             s.execute("cam.feeds", &json!({"material": "steel", "kind": "slot", "diameter": 3})).unwrap_err().to_string().contains("side passes")
         );
+    }
+    /// A steel part too thick for the cutter's flutes, cut from both sides: the pins' holes in the
+    /// board, the first side's two programs, and the second side's two with the part turned over.
+    #[test]
+    fn a_thick_steel_part_is_five_programs_turned_over_on_two_pins() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+        for (center, radius) in [([10, 15], 5), ([30, 15], 5), ([20, 8], 4)] {
+            run(&mut s, "sketch.circle.center", json!({"center": center, "radius": radius}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let dir = std::env::temp_dir().join(format!("solidcraft-cam-steel-flip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ask = json!({
+            "material": "steel", "thickness": 12, "tool_diameter": 3, "flutes": 4, "flute_length": 9,
+            "stock": {"kind": "block", "size": [46, 36], "drilled": 7, "flip": {"pin_diameter": 8}},
+        });
+        // Without the flip the plan stops and offers it.
+        let mut one_side = ask.clone();
+        one_side["stock"] = json!({"kind": "block", "size": [46, 36], "drilled": 7});
+        one_side["dry_run"] = json!(true);
+        let deep = s.execute("cam.cut_out", &one_side).unwrap_err().to_string();
+        assert!(deep.contains("9 mm of flute") && deep.contains("from both sides"), "{deep}");
+        let mut with_path = ask.clone();
+        with_path["path"] = json!(dir.join("thick.nc").to_string_lossy());
+        with_path["paths"] = json!(true);
+        let out = run(&mut s, "cam.cut_out", with_path);
+        let op = out["operation"].as_str().unwrap().to_string();
+        let names = |reply: &Value| reply["cuts"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        // The reply's own program is the first run, the pins'; the four after it are listed in order.
+        assert_eq!(out["stage"], "pins");
+        assert_eq!(names(&out), [format!("{op}: Pin hole 1"), format!("{op}: Pin hole 2")]);
+        let later = out["programs"].as_array().unwrap();
+        assert_eq!(later.iter().map(|l| l["stage"].as_str().unwrap()).collect::<Vec<_>>(), ["holes", "outside", "holes_flipped", "outside_flipped"]);
+        assert!(out["outside"].is_null() && out["thread"].is_null());
+        assert_eq!(names(&later[1]), [format!("{op}: Outside clear"), format!("{op}: Outside finish")]);
+        assert_eq!(names(&later[3]), [format!("{op}: Outside clear, flipped"), format!("{op}: Outside finish, flipped")]);
+        assert!(names(&later[0]).len() == 6 && names(&later[2]).iter().all(|n| n.ends_with(", flipped")), "{:?}", names(&later[2]));
+        // Where the pins stand: the two 10 mm openings, turned over; and where the block lies.
+        let pins = out["pins"].as_array().unwrap();
+        assert!(pins.len() == 2 && pins.contains(&json!([30.0, 15.0])) && pins.contains(&json!([10.0, 15.0])), "{}", out["pins"]);
+        assert_eq!(out["stock"]["min"], json!([-3.0, -3.0]));
+        // Five files, numbered in the order run; each is its reply's program, read back within limits.
+        let files = ["thick-0-pins.nc", "thick-1-holes.nc", "thick-2-outside.nc", "thick-3-holes-flipped.nc", "thick-4-outside-flipped.nc"];
+        for (file, reply) in files.iter().zip(std::iter::once(&out).chain(later)) {
+            let text = std::fs::read_to_string(dir.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+            assert_eq!(Some(text.as_str()), reply["gcode"].as_str(), "{file}");
+            assert_eq!(reply["path"].as_str(), dir.join(file).to_str(), "{file}");
+            assert!(reply["readback"]["within"].as_bool().unwrap() && text.trim_end().ends_with("M30") && !text.contains("M8"), "{file}");
+        }
+        assert!(!dir.join("thick.nc").exists());
+        // Each side is cut half the steel and 0.5 mm deep; the pins' holes 8 mm into the board.
+        assert_eq!(out["extents"]["min"][2].as_f64(), Some(-8.0));
+        for side in [&later[1], &later[3]] {
+            assert!(side["extents"]["min"][2].as_f64().is_some_and(|z| (z + 6.5).abs() < 1e-9), "{}", side["extents"]);
+        }
+        // What is said of the pins and the turning over is told with the first program.
+        let warned = |what: &str| out["issues"].as_array().unwrap().iter().any(|i| i["message"].as_str().unwrap().contains(what));
+        assert!(warned("at most 5 mm above the board") && warned("2 mm of play") && warned("turned over"), "{}", out["issues"]);
+        // Only the first side's cuts are told to draw: the second side is cut as the mirror image.
+        assert_eq!(out["paths"].as_array().map(Vec::len), Some(8));
+        // The part is kept with its flip, and posted a program at a time.
+        let listed = run(&mut s, "cam.list", json!({}));
+        assert_eq!(listed["setups"][0]["operations"][0]["stock"]["flip"], json!({"pin_diameter": "8"}));
+        let unstaged = s.execute("cam.post", &json!({"setup": "Router"})).unwrap_err().to_string();
+        assert!(unstaged.contains("5 programs") && unstaged.contains("pins, then holes") && unstaged.contains("outside_flipped"), "{unstaged}");
+        for (stage, has, lacks) in
+            [("pins", "Pin hole 2", "Outside"), ("holes_flipped", "flipped", "Outside"), ("outside", "Outside finish", "flipped")]
+        {
+            let posted = run(&mut s, "cam.post", json!({"setup": "Router", "stage": stage}));
+            let text = posted["gcode"].as_str().unwrap();
+            assert!(text.contains(has) && !text.contains(lacks), "{stage}: {}", text.lines().take(8).collect::<Vec<_>>().join(" / "));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The pins named: by the centres of two round openings as drawn.
+        let mut named = ask.clone();
+        named["dry_run"] = json!(true);
+        named["stock"]["flip"]["pins"] = json!([[20, 8], [10, 15]]);
+        assert_eq!(run(&mut s, "cam.cut_out", named.clone())["pins"], json!([[20.0, 8.0], [30.0, 15.0]]));
+        // What cannot be turned over as asked is an error that says why, and a flip said badly is refused.
+        for (flip, why) in [
+            (json!({"pin_diameter": 8, "pins": [[20, 8], [25, 25]]}), "no round opening"),
+            (json!({"pin_diameter": 11}), "does not go in"),
+            (json!({"pin_diameter": 3}), "4.5 mm"),
+            (json!({}), "`stock.flip.pin_diameter`"),
+            (json!({"pin_diameter": 8, "pins": [[20, 8]]}), "`stock.flip.pins`"),
+            (json!({"pin_diameter": 8, "pins": [[20, 8], [10, "x"]]}), "`stock.flip.pins`"),
+            (json!(true), "`stock.flip` must be"),
+        ] {
+            let mut bad = named.clone();
+            bad["stock"]["flip"] = flip.clone();
+            let refused = s.execute("cam.cut_out", &bad).unwrap_err().to_string();
+            assert!(refused.contains(why), "{flip}: {refused}");
+        }
+        // A flip asked of a part the cutter reaches through is not made: two programs, and a note.
+        let mut thin = named.clone();
+        (thin["thickness"], thin["stock"]["flip"]) = (json!(3), json!({"pin_diameter": 8}));
+        let out = run(&mut s, "cam.cut_out", thin);
+        assert_eq!((out["stage"].as_str(), out["programs"].as_array().map(Vec::len)), (Some("holes"), Some(1)));
+        assert!(out["pins"].is_null() && out["outside"].is_object());
+        assert!(out["issues"].as_array().unwrap().iter().any(|i| i["message"].as_str().unwrap().contains("from one side")), "{}", out["issues"]);
     }
 }

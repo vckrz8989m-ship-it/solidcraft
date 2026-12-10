@@ -832,6 +832,21 @@ pub struct CamPartStock {
     /// stock does not already have.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drilled: Option<Expr>,
+    /// Cut from both sides when the cutter's flutes do not reach through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flip: Option<CamPartFlip>,
+}
+
+/// Cutting a steel part from both sides, turned over on two pins
+/// (`solidcraft_cam::router::steel::Flip`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CamPartFlip {
+    /// The pins' diameter.
+    pub pin_diameter: Expr,
+    /// The two round openings the pins stand in, by their centres in the setup's XY as drawn.
+    /// None: the two the plan cuts that are farthest apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pins: Option<[[f64; 2]; 2]>,
 }
 
 /// The stock's shape.
@@ -936,6 +951,12 @@ impl CamOperation {
                         }
                         if let Some(drilled) = &stock.drilled {
                             check_expr(drilled, "the diameter drilled")?;
+                        }
+                        if let Some(flip) = &stock.flip {
+                            check_expr(&flip.pin_diameter, "the pins' diameter")?;
+                            if flip.pins.is_some_and(|pins| pins.iter().flatten().any(|v| !v.is_finite() || v.abs() > 1.0e5)) {
+                                return Err(DocError::Invalid("the pins' places must be finite".into()));
+                            }
                         }
                     }
                     (false, None) => {}
@@ -1100,7 +1121,7 @@ mod tests {
         let op: CamOperation = serde_json::from_str(text).unwrap();
         op.validate().unwrap();
         let CamOperation::Part { stock, .. } = &op else { panic!("not a part: {op:?}") };
-        assert_eq!(stock, &Some(CamPartStock { shape: CamStockShape::Blank { allowance: Expr::new("2 mm") }, drilled: None }));
+        assert_eq!(stock, &Some(CamPartStock { shape: CamStockShape::Blank { allowance: Expr::new("2 mm") }, drilled: None, flip: None }));
         assert_eq!(serde_json::from_str::<CamOperation>(&serde_json::to_string(&op).unwrap()).unwrap(), op);
         // A block keeps its size, and either kind the holes drilled first.
         let block = text.replace(r#"{"kind":"blank","allowance":"2 mm"}"#, r#"{"kind":"block","size":["80 mm","60 mm"],"drilled":"7 mm"}"#);
@@ -1109,7 +1130,11 @@ mod tests {
         let CamOperation::Part { stock, .. } = &op else { panic!("not a part") };
         assert_eq!(
             stock,
-            &Some(CamPartStock { shape: CamStockShape::Block { size: [Expr::new("80 mm"), Expr::new("60 mm")] }, drilled: Some(Expr::new("7 mm")) })
+            &Some(CamPartStock {
+                shape: CamStockShape::Block { size: [Expr::new("80 mm"), Expr::new("60 mm")] },
+                drilled: Some(Expr::new("7 mm")),
+                flip: None
+            })
         );
         let written = serde_json::to_string(&op).unwrap();
         assert!(written.contains(r#""stock":{"kind":"block","size":["80 mm","60 mm"],"drilled":"7 mm"}"#), "{written}");
@@ -1127,6 +1152,30 @@ mod tests {
             assert!(block.contains(from), "{from}");
             let broken = serde_json::from_str::<CamOperation>(&block.replace(from, to));
             assert!(broken.is_err() || broken.is_ok_and(|b| b.validate().is_err()), "{from} to {to}");
+        }
+        // Cut from both sides: the pins' diameter is kept, and the openings they stand in when named.
+        for (flip, pins) in [
+            (r#"{"pin_diameter":"8 mm"}"#, None),
+            (r#"{"pin_diameter":"8 mm","pins":[[10.0,15.0],[30.0,15.0]]}"#, Some([[10.0, 15.0], [30.0, 15.0]])),
+        ] {
+            let both = block.replace(r#""drilled":"7 mm""#, &format!(r#""drilled":"7 mm","flip":{flip}"#));
+            let op: CamOperation = serde_json::from_str(&both).unwrap();
+            op.validate().unwrap();
+            let CamOperation::Part { stock: Some(stock), .. } = &op else { panic!("no stock") };
+            assert_eq!(stock.flip, Some(CamPartFlip { pin_diameter: Expr::new("8 mm"), pins }));
+            let written = serde_json::to_string(&op).unwrap();
+            assert!(written.contains(&format!(r#""flip":{flip}"#)), "{written}");
+            assert_eq!(serde_json::from_str::<CamOperation>(&written).unwrap(), op);
+        }
+        for bad in [
+            r#"{"pin_diameter":""}"#,
+            r#"{}"#,
+            r#"{"pin_diameter":"8 mm","pins":[[10.0,15.0]]}"#,
+            r#"{"pin_diameter":"8 mm","pins":[[1e300,15.0],[30.0,15.0]]}"#,
+        ] {
+            let both = block.replace(r#""drilled":"7 mm""#, &format!(r#""drilled":"7 mm","flip":{bad}"#));
+            let broken = serde_json::from_str::<CamOperation>(&both);
+            assert!(broken.is_err() || broken.is_ok_and(|b| b.validate().is_err()), "{bad}");
         }
         // A part of an older design has no stock, and writes none.
         let old = r#"{"type":"part","name":"Plate","tool":1,"geometry":{"type":"sketch","sketch":3},"material":"aluminum","thickness":"6 mm"}"#;
