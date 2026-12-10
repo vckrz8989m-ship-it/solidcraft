@@ -10,7 +10,9 @@
 //! Mild steel is apart: it is cut in narrow side passes from a stock that must be told (a plasma
 //! blank with material left on every edge, or a block, either with holes drilled first), so
 //! choosing it shows the stock's rows in place of the hold-down, the pockets and the threads,
-//! and Save G-code writes two files: the openings, then the outside.
+//! and Save G-code writes two files: the openings, then the outside. Cut from both sides (a
+//! part thicker than the cutter's flutes, turned over on two pins) it writes five: the pins'
+//! holes in the board, then each side's two.
 //!
 //! The part's round holes are listed (`cam.holes`), each with a thread to choose. Once one has
 //! a thread the dialog asks for the thread mill (those used before by name, each with the fit
@@ -54,6 +56,15 @@ pub(crate) fn carved_materials() -> &'static [(&'static str, &'static str)] {
 }
 /// What a steel part is cut from, as `cam.cut_out` names it, and its label.
 const STOCKS: [(&str, &str); 2] = [("blank", "Plasma blank"), ("block", "Block")];
+/// A steel part's programs, as `cam.cut_out` names their stages, each with the label of its
+/// time in the plan.
+const STAGES: [(&str, &str); 5] = [
+    ("pins", "Pin holes cutting time"),
+    ("holes", "Openings cutting time"),
+    ("outside", "Outside cutting time"),
+    ("holes_flipped", "Openings cutting time, turned over"),
+    ("outside_flipped", "Outside cutting time, turned over"),
+];
 /// How hard to cut, as `cam.cut_out` names it, and its label.
 pub(crate) const TIERS: [(&str, &str); 3] = [("careful", "Careful (first cut)"), ("standard", "Standard"), ("bold", "Bold (proven machine)")];
 pub(crate) const FLUTES: [&str; 4] = ["1", "2", "3", "4"];
@@ -157,6 +168,11 @@ pub struct Memory {
     pub block_y: String,
     #[serde(default)]
     pub drilled: String,
+    /// Whether steel was last cut from both sides, and the pins' diameter.
+    #[serde(default)]
+    pub flip: bool,
+    #[serde(default)]
+    pub pin: String,
 }
 
 impl Memory {
@@ -233,6 +249,9 @@ pub struct CutOut {
     pub block_y: String,
     /// The diameter of the holes drilled first; empty: none.
     pub drilled: String,
+    /// Cut from both sides, turned over on two pins of this diameter.
+    pub flip: bool,
+    pub pin: String,
     /// The paths of the plan Check last made, drawn over the part.
     pub paths: Vec<Run>,
     /// What Check last found, a line each; the flag says the plan was refused.
@@ -357,6 +376,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         block_x: "80 mm".into(),
         block_y: "60 mm".into(),
         drilled: String::new(),
+        flip: false,
+        pin: "8 mm".into(),
         paths: Vec::new(),
         report: Vec::new(),
         refused: false,
@@ -381,6 +402,10 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     }
     if memory.drilled.len() <= 64 {
         k.drilled = memory.drilled.clone();
+    }
+    k.flip = memory.flip;
+    if !memory.pin.trim().is_empty() && memory.pin.len() <= 64 {
+        k.pin = memory.pin.clone();
     }
     k.cutters = memory.cutters;
     k.thread_mills = memory.thread_mills;
@@ -408,6 +433,10 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 CamStockShape::Block { size: [x, y] } => (k.stock, k.block_x, k.block_y) = (1, x.as_str().to_owned(), y.as_str().to_owned()),
             }
             k.drilled = stock.drilled.as_ref().map(|d| d.as_str().to_owned()).unwrap_or_default();
+            k.flip = stock.flip.is_some();
+            if let Some(flip) = &stock.flip {
+                k.pin = flip.pin_diameter.as_str().to_owned();
+            }
         }
         // Its threads, while their holes are still there (the holes are read as the rows are drawn).
         k.threads = threads.iter().map(|t| (spot(t.at), t.thread.clone())).collect();
@@ -465,6 +494,7 @@ pub fn remembered(old: &str, k: &CutOut) -> String {
         (memory.allowance, memory.block_x, memory.block_y) =
             (k.allowance.trim().to_owned(), k.block_x.trim().to_owned(), k.block_y.trim().to_owned());
         memory.drilled = k.drilled.trim().to_owned();
+        (memory.flip, memory.pin) = (k.flip, k.pin.trim().to_owned());
     }
     if !k.threads.is_empty() {
         let mill = k.typed_mill();
@@ -502,6 +532,9 @@ fn params(k: &CutOut) -> Result<Value, String> {
         };
         if !k.drilled.trim().is_empty() {
             stock["drilled"] = json!(k.drilled.trim());
+        }
+        if k.flip {
+            stock["flip"] = json!({"pin_diameter": text(&k.pin, "Pin diameter")?});
         }
         asked["stock"] = stock;
         return Ok(asked);
@@ -639,13 +672,24 @@ fn report(reply: &Value) -> Vec<String> {
         // The thread file's own extents are inside the cuts': its time, cuts and issues are told.
         out.extend(threads.into_iter().enumerate().filter(|(i, _)| *i != 1 && *i != 2).map(|(_, line)| line));
     }
-    // Steel: where its stock is to lie, then its second program, the outside's.
+    // Steel: where its stock is to lie and its pins stand, then its later programs in the order run.
     let tr = solidcraft_ui_text::tr_label;
+    let timed = |stage: &Value, of: &Value| {
+        let label = STAGES.iter().find(|s| Some(s.0) == stage.as_str()).map_or("Cutting time", |s| s.1);
+        format!("{}: {} min", tr(label), number(&of["readback"]["cut_minutes"]))
+    };
+    let later = reply["programs"].as_array().filter(|programs| !programs.is_empty());
+    if later.is_some()
+        && let Some(first) = out.first_mut()
+    {
+        *first = timed(&reply["stage"], reply);
+    }
+    let mut at = 1.min(out.len());
     let stock = &reply["stock"];
     if stock.is_object() {
         let (lo, hi) = (&stock["min"], &stock["max"]);
         out.insert(
-            1.min(out.len()),
+            at,
             format!(
                 "{}: X {} … {}   Y {} … {} mm ({} {} mm)",
                 tr("Stock"),
@@ -657,19 +701,21 @@ fn report(reply: &Value) -> Vec<String> {
                 number(&stock["margin"])
             ),
         );
+        at += 1;
     }
-    let outside = &reply["outside"];
-    if outside.is_object() {
-        if let Some(first) = out.first_mut() {
-            *first = format!("{}: {} min", tr("Openings cutting time"), number(&reply["readback"]["cut_minutes"]));
-        }
-        let mut told = outside.clone();
+    if let Some([a, b]) = reply["pins"].as_array().map(Vec::as_slice) {
+        out.insert(at.min(out.len()), format!("{}: X {} Y {}, X {} Y {} mm", tr("Pins"), number(&a[0]), number(&a[1]), number(&b[0]), number(&b[1])));
+    }
+    for program in later.into_iter().flatten() {
+        let mut told = program.clone();
         told["operation"] = reply["operation"].clone();
-        let mut second = lines(&told);
-        if let Some(first) = second.first_mut() {
-            *first = format!("{}: {} min", tr("Outside cutting time"), number(&outside["readback"]["cut_minutes"]));
+        let mut own = lines(&told);
+        if let Some(first) = own.first_mut() {
+            *first = timed(&program["stage"], program);
         }
-        out.extend(second);
+        // A side cut with the part turned over has the extents of the side before it.
+        let turned = program["stage"].as_str().is_some_and(|stage| stage.ends_with("_flipped"));
+        out.extend(own.into_iter().enumerate().filter(|(i, _)| !turned || (*i != 1 && *i != 2)).map(|(_, line)| line));
     }
     out
 }
@@ -700,7 +746,7 @@ fn planned_for(app: &SolveApp, k: &CutOut) -> String {
             (k.sketch, k.pocket_sketch, &k.pocket_depth),
             (k.material, &k.thickness, &k.diameter, k.flutes, &k.flute_length, k.tier, k.hold),
             (&k.threads, &k.tm_diameter, k.tm_flutes, &k.tm_reach, &k.tm_fit),
-            (k.stock, &k.allowance, &k.block_x, &k.block_y, &k.drilled)
+            (k.stock, &k.allowance, &k.block_x, &k.block_y, &k.drilled, k.flip, &k.pin)
         )
     )
 }
@@ -786,7 +832,21 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut CutOut) -> bool {
             enter |= field(ui, &mut k.drilled);
             crate::scenario::publish_handle("dialog:cut_out:drilled", ui.min_rect().center());
         });
+        // A part thicker than the cutter's flutes: half from each side, turned over on two pins.
+        form_row(ui, "Cut from both sides", |ui| {
+            crate::dialogs::check(ui, &mut k.flip);
+            crate::scenario::publish_handle("dialog:cut_out:flip", ui.min_rect().center());
+        });
+        if k.flip {
+            form_row(ui, "Pin diameter", |ui| {
+                enter |= field(ui, &mut k.pin);
+                crate::scenario::publish_handle("dialog:cut_out:pin", ui.min_rect().center());
+            });
+        }
         crate::ui_kit::text(ui, tr("cam.cut_out.steel_help"), crate::ui_kit::Text::Note("cut_out_steel_help"));
+        if k.flip {
+            crate::ui_kit::text(ui, tr("cam.cut_out.flip_help"), crate::ui_kit::Text::Note("cut_out_flip_help"));
+        }
     } else {
         form_row(ui, "Hold-down", |ui| {
             let labels: Vec<&str> = HOLDS.iter().map(|h| tr(h.1)).collect();
@@ -908,8 +968,8 @@ pub fn run(app: &mut SolveApp, k: &CutOut) -> Result<(), String> {
         match app.run("cam.cut_out", asked) {
             Ok(reply) => {
                 // With threads there are two files, the cuts' and the threads'; of steel, the
-                // openings' and the outside's: both are told.
-                let both = [&reply, &reply["thread"], &reply["outside"]];
+                // openings' and the outside's, or five for a part cut from both sides: all are told.
+                let both: Vec<&Value> = [&reply, &reply["thread"]].into_iter().chain(reply["programs"].as_array().into_iter().flatten()).collect();
                 let warnings: usize = both.iter().map(|r| r["issues"].as_array().map_or(0, Vec::len)).sum();
                 let minutes: f64 = both.iter().filter_map(|r| r["readback"]["cut_minutes"].as_f64()).sum();
                 let files: Vec<&str> = both.iter().filter_map(|r| r["path"].as_str()).collect();
@@ -1355,5 +1415,80 @@ mod tests {
         h.frames(3);
         let k = form(&h);
         assert_eq!((k.material, k.stock, k.block_x.as_str(), k.block_y.as_str(), k.drilled.as_str()), (steel, 1, "36 mm", "26 mm", "7 mm"));
+    }
+    /// A 40 x 30 mm plate with two 10 mm holes and an 8 mm one: thick, it is cut from both sides.
+    fn thick_plate(h: &mut crate::scenario::Harness) {
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]})).unwrap();
+        for (center, radius) in [([10, 15], 5), ([30, 15], 5), ([20, 8], 4)] {
+            h.app.run("sketch.circle.center", json!({"center": center, "radius": radius})).unwrap();
+        }
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+
+    #[test]
+    fn a_thick_steel_part_is_checked_and_saved_as_five_files() {
+        let mut h = crate::scenario::Harness::new();
+        thick_plate(&mut h);
+        h.app.start("cam.cut_out");
+        h.frames(3);
+        let steel = MATERIALS.iter().position(|m| m.0 == "steel").unwrap();
+        let shown = |row: &str| crate::scenario::handle_at(&format!("dialog:cut_out:{row}")).is_some();
+        edit(&mut h, |k| {
+            k.material = steel;
+            (k.thickness, k.diameter, k.flutes, k.flute_length) = ("12 mm".into(), "3 mm".into(), 3, "9 mm".into());
+            (k.stock, k.block_x, k.block_y, k.drilled) = (1, "46 mm".into(), "36 mm".into(), "7 mm".into());
+        });
+        // Too thick for the flutes from one side: Check says so, and that it can be cut from both.
+        assert!(shown("flip") && !shown("pin"));
+        assert!(params(&form(&h)).unwrap()["stock"].get("flip").is_none());
+        h.step(&json!({"click":{"handle":"dialog:cut_out:check"}})).unwrap();
+        h.frames(2);
+        let k = form(&h);
+        assert!(k.refused && k.report.iter().any(|l| l.contains("from both sides")), "{:?}", k.report);
+        // From both sides the pins' diameter is asked, and told with the stock.
+        edit(&mut h, |k| k.flip = true);
+        assert!(shown("pin"));
+        assert_eq!(params(&form(&h)).unwrap()["stock"]["flip"], json!({"pin_diameter": "8 mm"}));
+        h.step(&json!({"click":{"handle":"dialog:cut_out:check"}})).unwrap();
+        h.frames(2);
+        let k = form(&h);
+        assert!(!k.refused, "{:?}", k.report);
+        // The five programs in the order run, each with its time; where the pins stand.
+        let line = |what: &str| k.report.iter().position(|l| l.contains(what)).unwrap_or_else(|| panic!("no line with {what}: {:?}", k.report));
+        let order = [
+            line("Pin holes cutting time"),
+            line("Pin hole 1"),
+            line("Openings cutting time"),
+            line("Outside cutting time"),
+            line("Openings cutting time, turned over"),
+            line("Outside cutting time, turned over"),
+            line("Outside finish, flipped"),
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}: {:?}", k.report);
+        let pins = &k.report[line("Pins: X")];
+        assert!(pins.contains("X 30 Y 15") && pins.contains("X 10 Y 15"), "{pins}");
+        assert!(k.report.iter().any(|l| l.contains("at most 5 mm above the board")), "{:?}", k.report);
+        // Only the first side's paths are drawn over the part.
+        assert!(k.paths.iter().any(|r| r.cutting));
+        // Save writes the five files and keeps the part with its flip; the choices are remembered.
+        let dir = h.dir.clone();
+        h.app.services.pick_save =
+            Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(dir.join("thick.nc").to_string_lossy().into_owned())))));
+        h.step(&json!({"click":{"handle":"dialog:Save G-code…"}})).unwrap();
+        wait_for_picker(&mut h);
+        let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        for tag in ["-0-pins", "-1-holes", "-2-outside", "-3-holes-flipped", "-4-outside-flipped"] {
+            let file = format!("thick{tag}.nc");
+            assert!(h.dir.join(&file).exists() && status.contains(&file), "{file}: {status}");
+        }
+        assert!(!h.dir.join("thick.nc").exists());
+        let memory = Memory::read(&h.app.preferences.cut_out_memory);
+        assert_eq!((memory.material.as_str(), memory.flip, memory.pin.as_str()), ("steel", true, "8 mm"));
+        // Opened again, the dialog starts from the part kept.
+        h.app.start("cam.cut_out");
+        h.frames(3);
+        let k = form(&h);
+        assert!(k.material == steel && k.flip && k.pin == "8 mm" && k.thickness == "12 mm", "{:?}", (k.material, k.flip, &k.pin, &k.thickness));
     }
 }
