@@ -154,7 +154,7 @@ pub struct Planned {
 
 /// A point to measure the way to a loop from: a full circle's centre, else the mean of where
 /// its pieces start.
-fn middle(lp: &Loop2) -> Vec2 {
+pub(crate) fn middle(lp: &Loop2) -> Vec2 {
     if let [Seg2::Arc { center, .. }] = lp.segs.as_slice() {
         return *center;
     }
@@ -164,7 +164,7 @@ fn middle(lp: &Loop2) -> Vec2 {
 }
 
 /// The centre and radius of a loop that is one full circle.
-fn full_circle(lp: &Loop2) -> Option<(Vec2, f64)> {
+pub(crate) fn full_circle(lp: &Loop2) -> Option<(Vec2, f64)> {
     match lp.segs.as_slice() {
         [Seg2::Arc { center, radius, sweep, .. }] if (sweep.abs() - std::f64::consts::TAU).abs() < 1e-9 => Some((*center, *radius)),
         _ => None,
@@ -187,14 +187,14 @@ fn tabs_for(outline: &Loop2, tool: &Tool, material: Material, total: f64) -> Tab
 }
 
 /// Depth passes no deeper than `deepest` that share `total` evenly.
-fn even_stepdown(total: f64, deepest: f64) -> f64 {
+pub(crate) fn even_stepdown(total: f64, deepest: f64) -> f64 {
     let passes = (total / deepest.max(1e-6) - 1e-9).ceil().max(1.0);
     total / passes
 }
 
 /// What lies in an opening of another of `regions` is that opening's waste (or, of a pocket,
 /// the island's own top): the regions that are not.
-fn outermost(regions: &[Region2]) -> Vec<&Region2> {
+pub(crate) fn outermost(regions: &[Region2]) -> Vec<&Region2> {
     let nested = |b: &Region2| {
         let p = b.interior_point();
         regions.iter().any(|a| !std::ptr::eq(a, b) && a.outer.contains(p) && !a.contains(p))
@@ -292,7 +292,7 @@ pub struct RoundHole {
 }
 
 /// What opening `j` of part `i` is called, of `parts` parts.
-fn opening_name(parts: usize, i: usize, j: usize) -> String {
+pub(crate) fn opening_name(parts: usize, i: usize, j: usize) -> String {
     if parts > 1 { format!("Part {} opening {}", i + 1, j + 1) } else { format!("Opening {}", j + 1) }
 }
 

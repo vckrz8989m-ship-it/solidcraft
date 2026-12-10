@@ -6,6 +6,7 @@ use solidcraft_geom::prelude::*;
 use crate::router::auto::{Hold, PartCut, Planned, Pocket, ThreadedHole, Threading, plan_part, plan_part_threaded, plan_part_with, round_holes};
 use crate::router::feeds::{CutKind, FeedRequest, Material, Recipe, Tier, chip_thinning, recipe};
 use crate::router::solid::{SolidCut, plan_solid};
+use crate::router::steel::{CLEAR_STOP, LAP_STOP, MARGIN, SKIN, SteelCut, SteelPlan, Stock, TURN, plan_steel};
 use crate::router::threads::{THREADS, find, thread_feed};
 use crate::router::{MachineProfile, Severity, check_program, check_text, check_travel};
 use crate::*;
@@ -859,10 +860,10 @@ fn threads_of_a_size_share_an_operation_and_round_holes_are_named_as_the_plan_na
     let mut visited: Vec<(f64, f64)> = Vec::new();
     for (p, cutting) in quarter_op.path.points(0.01) {
         let near = [(10.0, 10.0), (50.0, 10.0), (50.0, 30.0)].into_iter().find(|c| ((p.x - c.0).powi(2) + (p.y - c.1).powi(2)).sqrt() < 2.0);
-        if let (true, Some(c)) = (cutting, near) {
-            if visited.last() != Some(&c) {
-                visited.push(c);
-            }
+        if let (true, Some(c)) = (cutting, near)
+            && visited.last() != Some(&c)
+        {
+            visited.push(c);
         }
     }
     assert_eq!(visited, [(10.0, 10.0), (50.0, 10.0), (50.0, 30.0)]);
@@ -1328,7 +1329,11 @@ fn steel_is_fed_for_narrow_side_passes_and_refused_every_other_cut() {
         let e = recipe(&steel(3.0, 4, kind), &m).unwrap_err().to_string();
         assert!(e.contains("side passes"), "{kind:?}: {e}");
     }
-    assert!(r.warnings.iter().any(|w| w.contains("air blast") && w.contains("drips")), "{:?}", r.warnings);
+    // Its one warning is what no feed can say: steel always runs above its cutters' usual speed
+    // here, and only a cutter too large to be slow enough at the spindle's slowest turn is told.
+    assert!(r.warnings.len() == 1 && r.warnings[0].contains("air blast") && r.warnings[0].contains("drips"), "{:?}", r.warnings);
+    let large = recipe(&steel(6.0, 4, CutKind::Adaptive), &m).unwrap();
+    assert!(large.warnings.iter().any(|w| w.contains("226 m/min") && w.contains("smaller cutter")), "{:?}", large.warnings);
     // The planners that slot do not plan steel: one error that says so, and nothing to cut.
     let refused = |plan: Planned| {
         assert!(plan.operations.is_empty(), "{:?}", plan.operations.iter().map(|o| &o.name).collect::<Vec<_>>());
@@ -1339,4 +1344,338 @@ fn steel_is_fed_for_narrow_side_passes_and_refused_every_other_cut() {
     let mut rough = steel_cutter(6.0);
     rough.flute_length = 22.0;
     refused(plan_solid(&bossed_base(), &rough, None, &SolidCut::new(Material::Steel), &m).unwrap());
+}
+
+/// The names of a steel plan's two programs' cuts.
+fn steel_cuts(plan: &SteelPlan) -> (Vec<&str>, Vec<&str>) {
+    (plan.holes.iter().map(|o| o.name.as_str()).collect(), plan.outside.iter().map(|o| o.name.as_str()).collect())
+}
+
+/// The fastest feed of an operation's moves.
+fn fastest(op: &Operation) -> f64 {
+    op.path.moves.iter().fold(0.0, |most, m| match *m {
+        Move::Feed { feed, .. } | Move::Arc { feed, .. } | Move::PlaneArc { feed, .. } => most.max(feed),
+        _ => most,
+    })
+}
+
+/// How far `p` is outside the 60 × 40 plate (0 inside it).
+fn off_plate(p: Vec3) -> f64 {
+    (-p.x).max(p.x - 60.0).max(0.0).hypot((-p.y).max(p.y - 40.0).max(0.0))
+}
+
+/// Where an operation's tool goes down at feed: each point it descends to, with the height.
+fn descents(op: &Operation) -> Vec<Vec3> {
+    let mut out = Vec::new();
+    let mut from: Option<Vec3> = None;
+    for m in &op.path.moves {
+        if let (Move::Feed { to, .. }, Some(at)) = (*m, from)
+            && to.z < at.z - 1e-9
+        {
+            assert!(v(to.x, to.y).dist(v(at.x, at.y)) < 1e-9, "{}: a descent that is not straight down: {at:?} to {to:?}", op.name);
+            out.push(to);
+        }
+        if let Some(to) = m.target() {
+            from = Some(to);
+        }
+    }
+    out
+}
+
+/// The demo plate with a 12 mm hole as a plasma blank with 2 mm left on every edge, 6 mm thick,
+/// cut with a 3 mm four-flute cutter: the hole is opened from the blank's own smaller hole, then
+/// the outside is cleaned up, each in side passes a level at a time and one finishing lap a level.
+#[test]
+fn a_steel_blank_is_cut_in_side_passes_the_openings_first_then_the_outside() {
+    let hole = 6.0;
+    let (m, part, tool) = (machine(), plate_with(&[(30.0, 20.0, hole)]), steel_cutter(3.0));
+    let plan = plan_steel(&part, &tool, &SteelCut::new(6.0, Stock::Blank { allowance: 2.0 }), &m).unwrap();
+    assert!(plan.issues.iter().all(|i| i.severity == Severity::Warning), "{:?}", plan.issues);
+    assert_eq!(steel_cuts(&plan), (vec!["Opening 1 clear", "Opening 1 finish"], vec!["Outside clear", "Outside finish"]));
+    // The blank is told as it was said: 2 mm round the part.
+    assert_eq!(plan.stock_box, Some([v(-2.0, -2.0), v(62.0, 42.0)]));
+    let r = 1.5;
+    let levels = [-6.2 / 3.0, -12.4 / 3.0, -6.2];
+    for op in plan.holes.iter().chain(&plan.outside) {
+        assert_eq!((op.spindle_rpm, op.tool.number, op.coolant), (12000.0, 1, false), "{}", op.name);
+        verify(&op.path, &Heights { clearance: 5.0, retract: 0.5, top: 0.0, bottom: -6.2 }).unwrap();
+        let (finishing, outside) = (op.name.ends_with("finish"), op.name.starts_with("Outside"));
+        // The side passes at their recipe's feed; the lap at its own along straight walls, and
+        // slower round the hole by as much as the hole's curve puts more of the edge in the skin.
+        let arc = |wall: Option<f64>| match wall {
+            Some(w) => (((w - SKIN).powi(2) - (w - r).powi(2) - r * r) / (2.0 * r * (w - r))).acos(),
+            None => (1.0 - SKIN / r).acos(),
+        };
+        let lap = if outside { 1340.0 } else { 1340.0 * arc(None).sin() / arc(Some(hole)).sin() };
+        close(fastest(op), if finishing { lap } else { 1130.0 }, 1e-6);
+        // Three levels, none deeper than the cutter is wide, and no cutting at any other height.
+        let mut seen = [false; 3];
+        for (p, cutting) in op.path.points(0.05) {
+            if !cutting || p.z > -1e-9 {
+                continue;
+            }
+            // Off the part: the clearing by the skin it leaves, the lap on the wall itself.
+            let wall = if outside { off_plate(p) } else { hole - v(p.x, p.y).dist(v(30.0, 20.0)) };
+            assert!(wall >= r + if finishing { 0.0 } else { SKIN } - 1e-6, "{} at {p:?}: {wall} from the wall", op.name);
+            if let Some(k) = levels.iter().position(|z| (p.z - z).abs() < 1e-6) {
+                seen[k] = true;
+            }
+        }
+        assert_eq!(seen, [true; 3], "{}", op.name);
+        // The tool goes down only where there is no steel: a clearing in the blank's own hole or
+        // beyond the blank's edge (each a margin smaller or larger than said), a lap where the
+        // clearing has been.
+        let down = descents(op);
+        assert!(!down.is_empty(), "{}", op.name);
+        for p in down {
+            let free = match (outside, finishing) {
+                (true, false) => off_plate(p) - (2.0 + MARGIN),
+                (false, false) => (hole - 2.0 - MARGIN) - v(p.x, p.y).dist(v(30.0, 20.0)),
+                (true, true) => off_plate(p) - SKIN,
+                (false, true) => (hole - SKIN) - v(p.x, p.y).dist(v(30.0, 20.0)),
+            };
+            assert!(free >= r - 1e-6, "{} goes down at {p:?} with {free} mm round its centre", op.name);
+        }
+    }
+    // The hole's program measured against the blank on its own, apart from the planner's measure.
+    let blank = regions_of(offset_regions(&part, -(2.0 + MARGIN), 0.005).unwrap());
+    let stuff = crate::engagement::Material { regions: blank, top: 0.0, within: None };
+    let clear = &plan.holes[0];
+    let e = crate::engagement::engagement(&clear.path, None, r, &stuff, 0.1).unwrap();
+    assert!(e.max_deg <= CLEAR_STOP && e.full_slot_share == 0.0 && e.mean_deg > 15.0, "{e:?}");
+    // What only words can say: the plasma's edge, and the change of hold between the programs.
+    let said = |what: &str| plan.issues.iter().any(|i| i.message.contains(what));
+    assert!(said("plasma-cut edge") && said("hold the part through its openings") && said("air blast"), "{:?}", plan.issues);
+}
+
+/// A 30 × 20 mm plate with round openings, each given as centre x, centre y and radius.
+fn tab_with(holes: &[(f64, f64, f64)]) -> [Region2; 1] {
+    [Region2 {
+        outer: Loop2::polygon(&[v(0.0, 0.0), v(30.0, 0.0), v(30.0, 20.0), v(0.0, 20.0)]),
+        holes: holes.iter().map(|&(x, y, r)| Loop2::circle(v(x, y), r).reversed()).collect(),
+    }]
+}
+
+/// The messages of a plan's issues of one severity, each with where it was found.
+fn told(plan: &SteelPlan, severity: Severity) -> Vec<String> {
+    plan.issues.iter().filter(|i| i.severity == severity).map(|i| format!("{}: {}", i.at.as_deref().unwrap_or("-"), i.message)).collect()
+}
+
+/// A block is cut away all round the part, and its openings are opened from holes drilled
+/// beforehand; without one an opening is left alone and the plan says what to drill and where.
+#[test]
+fn a_steel_block_is_cut_away_round_the_part_and_its_holes_opened_from_drilled_ones() {
+    let (m, part, tool) = (machine(), tab_with(&[(15.0, 10.0, 5.0)]), steel_cutter(3.0));
+    let mut cut = SteelCut::new(3.0, Stock::Block { size: [36.0, 26.0] });
+    cut.drilled = Some(7.0);
+    let plan = plan_steel(&part, &tool, &cut, &m).unwrap();
+    assert!(told(&plan, Severity::Error).is_empty(), "{:?}", plan.issues);
+    assert_eq!(steel_cuts(&plan), (vec!["Opening 1 clear", "Opening 1 finish"], vec!["Outside clear", "Outside finish"]));
+    // The block as it was said, centred on the part.
+    assert_eq!(plan.stock_box, Some([v(-3.0, -3.0), v(33.0, 23.0)]));
+    // What the plan measured of itself: side passes and laps under their limits, and not nothing.
+    assert_eq!(plan.measured.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["Opening 1", "Outside"]);
+    for (name, passes, lap) in &plan.measured {
+        assert!(*passes > 20.0 && *passes <= CLEAR_STOP && *lap > 15.0 && *lap <= LAP_STOP, "{name}: {passes} and {lap}");
+    }
+    // The outside's passes reach the block's far corners (a margin beyond them) and go down in the
+    // open air beyond the block; the hole's go down in the drilled hole, a margin smaller than said.
+    let r = 1.5;
+    let off_block = |p: Vec3| (-3.0 - p.x).max(p.x - 33.0).max(0.0).hypot((-3.0 - p.y).max(p.y - 23.0).max(0.0));
+    let outside = &plan.outside[0];
+    let far = outside
+        .path
+        .points(0.05)
+        .into_iter()
+        .filter(|(p, cutting)| *cutting && p.z < -1e-9)
+        .map(|(p, _)| v(p.x, p.y).dist(v(15.0, 10.0)))
+        .fold(0.0, f64::max);
+    assert!(far > v(18.0, 13.0).dist(v(0.0, 0.0)) - r, "{far}");
+    for p in descents(outside) {
+        assert!(off_block(p) >= MARGIN + r - 1e-6, "the outside goes down at {p:?}, {} mm off the block", off_block(p));
+    }
+    for p in descents(&plan.holes[0]) {
+        assert!(v(p.x, p.y).dist(v(15.0, 10.0)) <= 3.5 - MARGIN - r + 1e-6, "the hole's passes go down at {p:?}");
+    }
+    // One level: 3.2 mm, a little more than the cutter is wide, shared as two.
+    let lowest = |op: &Operation| op.path.stats().lowest_z.unwrap();
+    assert!(plan.holes.iter().chain(&plan.outside).all(|op| (lowest(op) + 3.2).abs() < 1e-9));
+    // Nothing drilled: the hole is left alone, with the drill that would start it and where; the
+    // outside is cut all the same, with a warning that nothing but glue holds the part.
+    cut.drilled = None;
+    let bare = plan_steel(&part, &tool, &cut, &m).unwrap();
+    assert_eq!(steel_cuts(&bare), (vec![], vec!["Outside clear", "Outside finish"]));
+    let warned = told(&bare, Severity::Warning);
+    assert!(
+        warned.iter().any(|w| w.starts_with("Opening 1: ") && w.contains("left alone") && w.contains("drill Ø7 mm or more at X 15 Y 10")),
+        "{warned:?}"
+    );
+    assert!(warned.iter().any(|w| w.contains("nothing holds the part")), "{warned:?}");
+    assert!(told(&bare, Severity::Error).is_empty());
+}
+
+/// What becomes of an opening depends on the hole there is to start in: the blank's own, a
+/// drilled one, or none the cutter fits with room.
+#[test]
+fn a_steel_opening_is_opened_only_from_a_hole_the_cutter_fits_with_room() {
+    let (m, tool) = (machine(), steel_cutter(3.0));
+    let blank = |cut: &SteelCut, hole: f64| plan_steel(&tab_with(&[(15.0, 10.0, hole)]), &tool, cut, &m).unwrap();
+    let mut cut = SteelCut::new(3.0, Stock::Blank { allowance: 2.0 });
+    // An 8 mm hole: the plasma cannot leave a hole in it the cutter starts in (it would be 4 mm).
+    let small = blank(&cut, 4.0);
+    assert_eq!(steel_cuts(&small).0, Vec::<&str>::new());
+    assert!(
+        told(&small, Severity::Warning)
+            .iter()
+            .any(|w| w.starts_with("Opening 1: ") && w.contains("Ø8 mm hole is left alone") && w.contains("drill Ø7 mm"))
+    );
+    // Drilled 7 mm first, it is opened from that: half a millimetre a side.
+    cut.drilled = Some(7.0);
+    let opened = blank(&cut, 4.0);
+    assert_eq!(steel_cuts(&opened).0, ["Opening 1 clear", "Opening 1 finish"]);
+    assert!(told(&opened, Severity::Error).is_empty(), "{:?}", opened.issues);
+    // A 6 mm drill is too small to start a 3 mm cutter in (it needs 7), and the plan says so.
+    cut.drilled = Some(6.0);
+    let tight = blank(&cut, 4.0);
+    assert!(steel_cuts(&tight).0.is_empty());
+    assert!(
+        told(&tight, Severity::Warning).iter().any(|w| w.contains("Ø6 mm drilled hole is too small to start in") && w.contains("drill Ø7 mm")),
+        "{:?}",
+        tight.issues
+    );
+    // An 8.5 mm drill leaves nothing of an 8 mm hole: it is left as drilled.
+    cut.drilled = Some(8.5);
+    let over = blank(&cut, 4.0);
+    assert!(steel_cuts(&over).0.is_empty());
+    assert!(told(&over, Severity::Warning).iter().any(|w| w.contains("leaves nothing of this Ø8 mm hole")), "{:?}", over.issues);
+    // A 6.6 mm hole is too small for any drill the cutter starts in: drilled to size by hand.
+    cut.drilled = None;
+    let tiny = blank(&cut, 3.3);
+    assert!(told(&tiny, Severity::Warning).iter().any(|w| w.contains("Ø6.6 mm hole is too small for the 3 mm cutter")), "{:?}", tiny.issues);
+    // Each of these still cuts the outside.
+    for plan in [&small, &tight, &over, &tiny] {
+        assert_eq!(steel_cuts(plan).1, ["Outside clear", "Outside finish"]);
+    }
+}
+
+/// Inside corners are cut as a cutter in steel can turn in them, and said; a slot or a notch it
+/// cannot follow stops the plan and names the place.
+#[test]
+fn steel_walls_are_followed_round_their_inside_corners_and_slots_stop_the_plan() {
+    let (m, tool) = (machine(), steel_cutter(3.0));
+    let cut = SteelCut::new(3.0, Stock::Blank { allowance: 2.0 });
+    // An L: one sharp inside corner in its outline.
+    let ell =
+        [Region2 { outer: Loop2::polygon(&[v(0.0, 0.0), v(30.0, 0.0), v(30.0, 10.0), v(12.0, 10.0), v(12.0, 24.0), v(0.0, 24.0)]), holes: vec![] }];
+    let plan = plan_steel(&ell, &tool, &cut, &m).unwrap();
+    assert!(told(&plan, Severity::Error).is_empty(), "{:?}", plan.issues);
+    let corner = 1.5 * (1.0 + TURN);
+    assert!(
+        told(&plan, Severity::Warning).iter().any(|w| w.contains("inside corners sharper than a 2.25 mm radius are cut with that radius")),
+        "{:?}",
+        plan.issues
+    );
+    // The lap turns in the corner about the corner's own centre, a cutter's radius inside the wall
+    // it leaves, and nowhere comes nearer the corner drawn than that wall.
+    let lap = &plan.outside[1];
+    let centre = v(12.0 + corner, 10.0 + corner);
+    let nearest =
+        lap.path.points(0.02).into_iter().filter(|(_, cutting)| *cutting).map(|(p, _)| v(p.x, p.y).dist(v(12.0, 10.0))).fold(f64::INFINITY, f64::min);
+    close(nearest, centre.dist(v(12.0, 10.0)) - (corner - 1.5), 0.02);
+    // Round that corner the lap is fed slower than along the walls: more of the edge is in the skin there.
+    let turn = lap.path.moves.iter().find_map(|mv| match *mv {
+        Move::Arc { center, feed, ccw: true, .. } if center.dist(centre) < 1e-6 => Some(feed),
+        _ => None,
+    });
+    assert!(turn.is_some_and(|feed| feed > 0.25 * 1340.0 && feed < 0.8 * 1340.0), "{turn:?}");
+    assert_eq!(fastest(lap), 1340.0);
+    let (_, passes, lapped) = plan.measured.last().unwrap();
+    assert!(*passes <= CLEAR_STOP && *lapped <= LAP_STOP, "{passes} and {lapped}");
+    // A notch 3.2 mm wide and 8 mm deep in the top edge is a slot to a 3 mm cutter: no plan.
+    let notched = [Region2 {
+        outer: Loop2::polygon(&[v(0.0, 0.0), v(30.0, 0.0), v(30.0, 20.0), v(16.6, 20.0), v(16.6, 12.0), v(13.4, 12.0), v(13.4, 20.0), v(0.0, 20.0)]),
+        holes: vec![],
+    }];
+    let refused = plan_steel(&notched, &tool, &cut, &m).unwrap();
+    assert_eq!(steel_cuts(&refused), (vec![], vec![]));
+    let errors = told(&refused, Severity::Error);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].starts_with("Outside: it is too narrow or too sharp for a 3 mm cutter in steel at X ")
+            && errors[0].contains("Y 12")
+            && errors[0].contains("steel is not slotted"),
+        "{errors:?}"
+    );
+    assert!(refused.measured.is_empty());
+    // A slot of an opening, 3.5 mm wide, is not cut either: it is left alone and said.
+    let slotted = [Region2 {
+        outer: Loop2::polygon(&[v(0.0, 0.0), v(30.0, 0.0), v(30.0, 20.0), v(0.0, 20.0)]),
+        holes: vec![Loop2::polygon(&[v(5.0, 8.0), v(25.0, 8.0), v(25.0, 11.5), v(5.0, 11.5)]).reversed()],
+    }];
+    let left = plan_steel(&slotted, &tool, &cut, &m).unwrap();
+    assert_eq!(steel_cuts(&left), (vec![], vec!["Outside clear", "Outside finish"]));
+    assert!(
+        told(&left, Severity::Warning).iter().any(|w| w.starts_with("Opening 1: ") && w.contains("narrower than 4.5 mm") && w.contains("left alone")),
+        "{:?}",
+        left.issues
+    );
+}
+
+/// What steel cannot be cut with, and numbers that are not a job, are said before anything is planned.
+#[test]
+fn steel_refuses_the_wrong_cutter_and_hostile_values_without_planning_or_panicking() {
+    let (m, part) = (machine(), tab_with(&[(15.0, 10.0, 5.0)]));
+    let cut = SteelCut::new(6.0, Stock::Blank { allowance: 2.0 });
+    let stopped = |tool: &Tool, cut: &SteelCut| {
+        let plan = plan_steel(&part, tool, cut, &m).unwrap();
+        assert_eq!(steel_cuts(&plan), (vec![], vec![]));
+        let errors = told(&plan, Severity::Error);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        errors[0].clone()
+    };
+    // A 6 mm cutter's edge is too fast at 12,000 rpm; a 1.5 mm one too slight; a ball end does not cut walls.
+    let fast = stopped(&steel_cutter(6.0), &cut);
+    assert!(fast.contains("226 m/min") && fast.contains("12000 rpm") && fast.contains("2 to 4.9 mm"), "{fast}");
+    assert!(stopped(&steel_cutter(1.5), &cut).contains("too slight for steel"));
+    let mut ball = steel_cutter(3.0);
+    ball.kind = ToolKind::BallEndmill;
+    assert!(stopped(&ball, &cut).contains("flat end mill, not a ball end mill"));
+    // 6.2 mm to cut and 5 mm of flute.
+    let mut stub = steel_cutter(3.0);
+    stub.flute_length = 5.0;
+    let short = stopped(&stub, &cut);
+    assert!(short.contains("6.2 mm deep") && short.contains("5 mm of flute"), "{short}");
+    // A block that is not larger than the part all round.
+    let snug = stopped(&steel_cutter(3.0), &SteelCut::new(6.0, Stock::Block { size: [31.0, 26.0] }));
+    assert!(snug.contains("block 31 × 26 mm is not 1 mm larger all round than the part, which is 30 × 20 mm"), "{snug}");
+    // A part larger than the clearing's raster for the cutter: said with the size that plans.
+    let huge = [Region2 { outer: Loop2::polygon(&[v(0.0, 0.0), v(400.0, 0.0), v(400.0, 300.0), v(0.0, 300.0)]), holes: vec![] }];
+    let big = plan_steel(&huge, &steel_cutter(3.0), &cut, &m).unwrap();
+    assert!(
+        steel_cuts(&big) == (vec![], vec![]) && told(&big, Severity::Error).iter().any(|e| e.contains("406 × 306 mm") && e.contains("mm square")),
+        "{:?}",
+        big.issues
+    );
+    // Hostile values are errors.
+    let tool = steel_cutter(3.0);
+    for bad in [f64::NAN, f64::INFINITY, -1.0, 0.0, 1.0e9] {
+        assert!(plan_steel(&part, &tool, &SteelCut::new(bad, Stock::Blank { allowance: 2.0 }), &m).is_err(), "thickness {bad}");
+        assert!(plan_steel(&part, &tool, &SteelCut::new(6.0, Stock::Blank { allowance: bad }), &m).is_err(), "allowance {bad}");
+        assert!(plan_steel(&part, &tool, &SteelCut::new(6.0, Stock::Block { size: [bad, 30.0] }), &m).is_err(), "block {bad}");
+        let mut drilled = cut;
+        drilled.drilled = Some(bad);
+        assert!(plan_steel(&part, &tool, &drilled, &m).is_err(), "drilled {bad}");
+        let mut high = cut;
+        high.top = bad * 1.0e6;
+        assert!(plan_steel(&part, &tool, &high, &m).is_err() || bad == 0.0, "top {bad}");
+    }
+    assert!(plan_steel(&[], &tool, &cut, &m).is_err());
+    let many = [Region2 {
+        outer: Loop2::polygon(&[v(0.0, 0.0), v(3000.0, 0.0), v(3000.0, 20.0), v(0.0, 20.0)]),
+        holes: (0..2001).map(|i| Loop2::circle(v(1.0 + f64::from(i), 10.0), 0.2).reversed()).collect(),
+    }];
+    assert!(matches!(plan_steel(&many, &tool, &cut, &m), Err(CamError::TooLarge(_))));
+    // The stock's two kinds are told apart by `kind` when read.
+    assert_eq!(serde_json::from_str::<Stock>(r#"{"kind":"blank","allowance":2.0}"#).unwrap(), Stock::Blank { allowance: 2.0 });
+    assert_eq!(serde_json::from_str::<Stock>(r#"{"kind":"block","size":[80.0,60.0]}"#).unwrap(), Stock::Block { size: [80.0, 60.0] });
 }

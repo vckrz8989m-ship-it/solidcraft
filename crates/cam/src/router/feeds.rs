@@ -69,6 +69,9 @@ pub enum Material {
 pub const SIDE_WIDTH: f64 = 0.07;
 /// The depth of such a pass as a share of the diameter: careful, standard, bold.
 pub const SIDE_DEPTH: [f64; 3] = [0.5, 1.0, 1.0];
+/// The fastest the cutter's edge may run in such a material at the spindle's slowest speed
+/// (m/min): the top of what the makers of coated cutters give for narrow cuts in steel.
+pub const SIDE_TOP_SPEED: f64 = 185.0;
 
 /// Chip thickness (mm) of a single-flute cutter up to a diameter: careful, standard, bold.
 type Band = (f64, [f64; 3]);
@@ -476,7 +479,14 @@ pub fn recipe(request: &FeedRequest, machine: &MachineProfile) -> Result<Recipe>
     };
     let surface_speed = PI * d * rpm / 1000.0;
     if request.rpm.is_none() && ideal < spindle.rpm_min {
-        warnings.push(format!("a cutter this large wants {ideal:.0} rpm, below the spindle's slowest: use it for light cuts only"));
+        // Steel is always cut above its cutters' usual speed here: what matters is how far above.
+        if !side_only {
+            warnings.push(format!("a cutter this large wants {ideal:.0} rpm, below the spindle's slowest: use it for light cuts only"));
+        } else if surface_speed > SIDE_TOP_SPEED {
+            warnings.push(format!(
+                "the edge of a {d} mm cutter runs at {surface_speed:.0} m/min at the spindle's slowest speed, and steel takes {SIDE_TOP_SPEED:.0} at most: use a smaller cutter"
+            ));
+        }
     }
 
     let width = match (request.width, engagement.width) {
