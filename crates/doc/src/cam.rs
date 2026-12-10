@@ -815,7 +815,33 @@ pub enum CamOperation {
         /// Added to the threads' major diameter: above 0 cuts deeper and loosens them.
         #[serde(default = "zero_mm", skip_serializing_if = "is_zero_mm")]
         thread_fit: Expr,
+        /// What a steel part is cut from. Steel is planned from its stock, in side passes only
+        /// (`solidcraft_cam::router::steel`), and has one; no other material does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stock: Option<CamPartStock>,
     },
+}
+
+/// What a steel part is cut from, its lengths as expressions
+/// (`solidcraft_cam::router::steel::Stock` and the holes drilled first).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CamPartStock {
+    #[serde(flatten)]
+    pub shape: CamStockShape,
+    /// The diameter of the holes drilled beforehand at the centre of every round opening the
+    /// stock does not already have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drilled: Option<Expr>,
+}
+
+/// The stock's shape.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CamStockShape {
+    /// The part's own shape with at most `allowance` left on every edge, inside and out.
+    Blank { allowance: Expr },
+    /// A rectangle `size` (X and Y) centred on the part's bounding box.
+    Block { size: [Expr; 2] },
 }
 
 /// A thread in a part: the round opening it is milled in, named by its centre, and its size.
@@ -891,7 +917,29 @@ impl CamOperation {
                 check_expr(&params.ramp_angle, "ramp_angle")?;
                 check_spindle(*spindle_rpm)?;
             }
-            CamOperation::Part { thickness, top, finish_stock, break_through, pockets, threads, thread_tool, thread_fit, .. } => {
+            CamOperation::Part {
+                material, thickness, top, finish_stock, break_through, pockets, threads, thread_tool, thread_fit, stock, ..
+            } => {
+                match (material.side_cuts_only(), stock) {
+                    (true, None) => return Err(DocError::Invalid("a steel part needs its stock told (`stock`): a blank or a block".into())),
+                    (false, Some(_)) => return Err(DocError::Invalid("only a steel part is cut from a stock told (`stock`)".into())),
+                    (true, Some(stock)) => {
+                        if !pockets.is_empty() || !threads.is_empty() {
+                            return Err(DocError::Invalid("a steel part has no pockets and no threads: steel is cut in side passes only".into()));
+                        }
+                        match &stock.shape {
+                            CamStockShape::Blank { allowance } => check_expr(allowance, "the stock's allowance")?,
+                            CamStockShape::Block { size: [x, y] } => {
+                                check_expr(x, "the block's size")?;
+                                check_expr(y, "the block's size")?;
+                            }
+                        }
+                        if let Some(drilled) = &stock.drilled {
+                            check_expr(drilled, "the diameter drilled")?;
+                        }
+                    }
+                    (false, None) => {}
+                }
                 check_expr(thread_fit, "thread_fit")?;
                 if threads.len() > MAX_PART_THREADS {
                     return Err(DocError::Invalid(format!("a part has at most {MAX_PART_THREADS} threads")));
@@ -1009,6 +1057,7 @@ mod tests {
             threads: vec![CamPartThread { at: [0.0, 0.0], thread: "M6".into() }; MAX_PART_THREADS + 1],
             thread_tool: Some(2),
             thread_fit: zero_mm(),
+            stock: None,
         };
         assert!(crowd.validate().is_err());
         // Pockets are kept with their sketch and their depth, and a blank depth is refused.
@@ -1040,8 +1089,50 @@ mod tests {
             threads: Vec::new(),
             thread_tool: None,
             thread_fit: zero_mm(),
+            stock: None,
         };
         assert!(blank.validate().is_err());
+    }
+
+    #[test]
+    fn a_steel_part_keeps_its_stock_and_no_other_part_has_one() {
+        let text = r#"{"type":"part","name":"Plate","tool":1,"geometry":{"type":"sketch","sketch":3},"material":"steel","thickness":"6 mm","stock":{"kind":"blank","allowance":"2 mm"}}"#;
+        let op: CamOperation = serde_json::from_str(text).unwrap();
+        op.validate().unwrap();
+        let CamOperation::Part { stock, .. } = &op else { panic!("not a part: {op:?}") };
+        assert_eq!(stock, &Some(CamPartStock { shape: CamStockShape::Blank { allowance: Expr::new("2 mm") }, drilled: None }));
+        assert_eq!(serde_json::from_str::<CamOperation>(&serde_json::to_string(&op).unwrap()).unwrap(), op);
+        // A block keeps its size, and either kind the holes drilled first.
+        let block = text.replace(r#"{"kind":"blank","allowance":"2 mm"}"#, r#"{"kind":"block","size":["80 mm","60 mm"],"drilled":"7 mm"}"#);
+        let op: CamOperation = serde_json::from_str(&block).unwrap();
+        op.validate().unwrap();
+        let CamOperation::Part { stock, .. } = &op else { panic!("not a part") };
+        assert_eq!(
+            stock,
+            &Some(CamPartStock { shape: CamStockShape::Block { size: [Expr::new("80 mm"), Expr::new("60 mm")] }, drilled: Some(Expr::new("7 mm")) })
+        );
+        let written = serde_json::to_string(&op).unwrap();
+        assert!(written.contains(r#""stock":{"kind":"block","size":["80 mm","60 mm"],"drilled":"7 mm"}"#), "{written}");
+        assert_eq!(serde_json::from_str::<CamOperation>(&written).unwrap(), op);
+        // Steel needs its stock told; no other material has one; steel has no pockets and no threads.
+        for (from, to) in [
+            (r#","stock":{"kind":"block","size":["80 mm","60 mm"],"drilled":"7 mm"}"#, ""),
+            (r#""material":"steel""#, r#""material":"aluminum""#),
+            (r#""80 mm""#, r#"" ""#),
+            (r#""7 mm""#, r#""""#),
+            (r#""thickness":"6 mm""#, r#""thickness":"6 mm","pockets":[{"geometry":{"type":"sketch","sketch":4},"depth":"2 mm"}]"#),
+            (r#""thickness":"6 mm""#, r#""thickness":"6 mm","threads":[{"at":[45.0,20.0],"thread":"M6"}],"thread_tool":2"#),
+            (r#""kind":"block""#, r#""kind":"billet""#),
+        ] {
+            assert!(block.contains(from), "{from}");
+            let broken = serde_json::from_str::<CamOperation>(&block.replace(from, to));
+            assert!(broken.is_err() || broken.is_ok_and(|b| b.validate().is_err()), "{from} to {to}");
+        }
+        // A part of an older design has no stock, and writes none.
+        let old = r#"{"type":"part","name":"Plate","tool":1,"geometry":{"type":"sketch","sketch":3},"material":"aluminum","thickness":"6 mm"}"#;
+        let op: CamOperation = serde_json::from_str(old).unwrap();
+        let CamOperation::Part { stock, .. } = &op else { panic!("not a part") };
+        assert!(stock.is_none() && !serde_json::to_string(&op).unwrap().contains(r#""stock""#));
     }
 
     #[test]

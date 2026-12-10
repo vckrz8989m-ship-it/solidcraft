@@ -5,9 +5,10 @@
 
 use serde_json::{Value, json};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_cam::router::auto::{PartCut, Planned, Pocket, ThreadedHole, Threading, plan_part_threaded, round_holes};
+use solidcraft_cam::router::auto::{PartCut, Pocket, ThreadedHole, Threading, plan_part_threaded, round_holes};
 use solidcraft_cam::router::feeds::{CutKind, FeedRequest, Material, Tier, recipe};
 use solidcraft_cam::router::solid::{SolidCut, block, plan_solid};
+use solidcraft_cam::router::steel::{MARGIN as STOCK_MARGIN, SteelCut, Stock, plan_steel};
 use solidcraft_cam::router::threads::{THREADS, find as find_thread};
 use solidcraft_cam::router::{Issue, MachineProfile, Severity, check_program, check_text, check_travel};
 use solidcraft_cam::{
@@ -15,9 +16,9 @@ use solidcraft_cam::{
     readback,
 };
 use solidcraft_doc::cam::{
-    CamContourParams, CamCut, CamFaceRef, CamGeometry, CamOperation, CamPartPocket, CamPartThread, CamPocketParams, CamSettings, CamSetup, CamSide,
-    MAX_OPS, MAX_PART_THREADS, MAX_SETUPS, MAX_TOOLS, PolygonRegion, StockBox, WcsOriginMode, default_contour_params, default_cut,
-    default_pocket_params,
+    CamContourParams, CamCut, CamFaceRef, CamGeometry, CamOperation, CamPartPocket, CamPartStock, CamPartThread, CamPocketParams, CamSettings,
+    CamSetup, CamSide, CamStockShape, MAX_OPS, MAX_PART_THREADS, MAX_SETUPS, MAX_TOOLS, PolygonRegion, StockBox, WcsOriginMode,
+    default_contour_params, default_cut, default_pocket_params,
 };
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::project::resolve_face_indices;
@@ -57,21 +58,21 @@ pub static COMMANDS: &[CommandSpec] = &[
     ),
     CommandSpec::new("cam.op.part", "Cut Out Part", part_cmd).icon("cut").params(
         "setup; name; tool (number); sketch?: id or name, with profiles?; faces?; or outer/regions; holes?; \
-         material: aluminum|aluminum_soft|brass|acrylic|soft_plastic|hardwood|softwood|acetal|polycarbonate|nylon|peek|fiberglass|carbon_fibre|copper; thickness (of the plate); \
+         material: aluminum|aluminum_soft|brass|acrylic|soft_plastic|hardwood|softwood|acetal|polycarbonate|nylon|peek|fiberglass|carbon_fibre|copper|steel; thickness (of the plate); \
          tier?: careful|standard|bold (default standard); top? (the plate's top, default 0); finish_stock? (default 0.2 mm); \
          break_through? (below the plate, default 0.2 mm); coolant?: bool (default true); \
          hold?: tabs|none (default tabs: three to eight holding tabs are left round the outside); \
          pockets?: [{sketch | faces | outer | regions, depth}] (recesses cut depth deep from the top, before the openings; \
          what is drawn inside one is left standing); \
          threads?: [{at: [x, y], thread}] with thread_mill (a defined thread mill's number, or thread_mill_diameter as cam.cut_out) \
-         and thread_fit? as cam.cut_out; \
+         and thread_fit? as cam.cut_out; stock?: as cam.cut_out (steel only); \
          machine?: (default flexihal-router; what the plan is tried on, cam.post names the one it is written for) → \
-         {setup, operation, cuts: [names in cutting order], issues}. Every opening the tool fits is roughed and \
+         {setup, operation, cuts: [names in cutting order], issues, stock?}. Every opening the tool fits is roughed and \
          finished, nearest first, then the outside is, at the machine's feeds; the cuts are planned again when posting.",
     ),
     CommandSpec::new("cam.cut_out", "Cut Out Part to G-code", cut_out_cmd).icon("cut").params(
         "sketch?: id or name (default the newest sketch), with profiles?; faces?; or outer/regions; holes?; \
-         material: aluminum|aluminum_soft|brass|acrylic|soft_plastic|hardwood|softwood|acetal|polycarbonate|nylon|peek|fiberglass|carbon_fibre|copper; thickness (of the plate); \
+         material: aluminum|aluminum_soft|brass|acrylic|soft_plastic|hardwood|softwood|acetal|polycarbonate|nylon|peek|fiberglass|carbon_fibre|copper|steel; thickness (of the plate); \
          tool?: number of a defined tool, or tool_diameter with flutes? (default 1) and flute_length? (default 3 diameters): \
          a tool of that size is used, or defined under the next free number; tier?: careful|standard|bold; hold?: tabs|none; pockets?: [{sketch, depth}] as cam.op.part; \
          threads?: [{at: [x, y], thread}] (a round opening by its centre in the setup's XY, as cam.holes lists them, and a thread: \
@@ -79,15 +80,23 @@ pub static COMMANDS: &[CommandSpec] = &[
          with thread_mill?: number of a defined thread mill, or thread_mill_diameter with thread_mill_flutes? (default 3) and \
          thread_mill_reach? (default 3 diameters): a single-form 60° thread mill, used or defined as the cutter is; \
          thread_fit? (added to the threads' major diameter, -0.2 to 0.5 mm, default 0: above 0 loosens them); \
+         stock?: {kind: blank, allowance? (left on every edge of the part's own shape, default 2 mm)} | {kind: block, size: [x, y] \
+         (a rectangle centred on the part)}, either with drilled? (the diameter of the holes drilled first at the centres of round \
+         openings): what a steel part is cut from (steel only, and steel's default is a blank; steel has no hold, pockets or threads); \
          name?: the operation's (default the sketch's name); setup?: (default Router, made when missing: work zero at the \
          sketch origin, Z 0 on the plate's top); machine?: (default flexihal-router); path?: file the G-code is written to; \
          dry_run?: bool (plan and check only: nothing is kept in the design or written); \
          paths?: bool (also reply paths: [{name, points: [[x, y, z, cutting 1|0]]}] in model coordinates, to draw) → \
          {setup, operation, tool, cuts: [{name, rpm, feed}] in cutting order, issues, extents, gcode, readback, path?, \
-         thread?: {name, tool, cuts, issues, extents, gcode, readback, path?}}. One step from a drawn outline to a \
+         thread?: {name, tool, cuts, issues, extents, gcode, readback, path?}, \
+         outside?: {name, tool, cuts, issues, extents, gcode, readback, path?}, stock?: {kind, min: [x, y], max: [x, y], margin}}. \
+         One step from a drawn outline to a \
          checked program of that part alone: the part is kept in the setup as cam.op.part would keep it. With threads there are \
          two programs, one a cutter (the thread mill is zeroed anew): the reply's own and `thread`, written with `-1-cut` and \
-         `-2-thread` put before the path's extension, both checked before either is written.",
+         `-2-thread` put before the path's extension, both checked before either is written. Steel is cut in narrow side \
+         passes only, from the stock told: its openings that have a hole to start in, then its outside, as two programs with \
+         the same cutter and zero and a change of hold between them: the reply's own (the openings) and `outside`, written with \
+         `-1-holes` and `-2-outside` before the extension; `stock` is where the stock is to lie in the setup's XY, within `margin`.",
     ),
     CommandSpec::new("cam.holes", "List Part Holes", holes_cmd).icon("hole").noundo().params(
         "sketch?: id or name (default the newest sketch), with profiles?; faces?; or outer/regions; holes?; setup?: (default Router) → \
@@ -120,15 +129,16 @@ pub static COMMANDS: &[CommandSpec] = &[
          machine-coordinate moves its controller refuses); machine_origin?: [x,y,z] the work zero in machine coordinates \
          (checks travel when the machine's is known); program?: name (default the setup's); \
          tool?: number (only the operations that tool cuts; a setup whose part has threads is posted one cutter at a time, \
-         since the thread mill is zeroed anew); \
+         since the thread mill is zeroed anew); stage?: holes|outside (a steel part's two programs, posted one at a time: \
+         the hold is changed between them); \
          path?: file the G-code is written to, once it has passed every check → \
          {gcode, extension, post, operations, readback, extents: {min, max} of all motion in work coordinates, \
          machine?, issues?, path?}. G-code is always read back and checked \
          against the toolpaths; with a machine, an issue that would stop the program is an error.",
     ),
     CommandSpec::new("cam.feeds", "Feeds and Speeds", feeds_cmd).icon("settings").params(
-        "material: aluminum|aluminum_soft|brass|acrylic|soft_plastic|hardwood|softwood|acetal|polycarbonate|nylon|peek|fiberglass|carbon_fibre|copper; \
-         kind: slot|pocket|adaptive|finish|bore; tool?: number of a defined tool, or diameter (mm) with flutes? (default 1); \
+        "material: aluminum|aluminum_soft|brass|acrylic|soft_plastic|hardwood|softwood|acetal|polycarbonate|nylon|peek|fiberglass|carbon_fibre|copper|steel \
+         (steel: adaptive and finish only); kind: slot|pocket|adaptive|finish|bore; tool?: number of a defined tool, or diameter (mm) with flutes? (default 1); \
          tier?: careful|standard|bold (default standard); rpm?; width?; depth? (mm; for a bore the helix pitch); \
          machine?: (default flexihal-router); apply?: bool (write the speed, feeds, depth and width into the tool) → \
          {recipe: {rpm, feed, ramp_feed, width, depth, chip_thickness, cut_power, spindle_power, warnings, …}}. \
@@ -411,8 +421,9 @@ fn part_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let name = str_(p, "name").map(str::trim).filter(|n| !n.is_empty() && n.len() <= 128).ok_or_else(|| bad(cmd, "`name` is required"))?.to_string();
     let tool = num(p, "tool").filter(|n| *n >= 1.0 && n.fract() == 0.0).map(|n| n as u32).ok_or_else(|| bad(cmd, "`tool` must be a tool number"))?;
     let cutter = s.doc.cam.tool(tool).cloned().ok_or_else(|| bad(cmd, format!("no tool {tool} (cam.tool.define first)")))?;
-    let material: Material = word(cmd, p, "material", "aluminum, aluminum_soft, brass, acrylic, soft_plastic, hardwood, softwood, acetal, polycarbonate, nylon, peek, fiberglass, carbon_fibre or copper")?
-        .ok_or_else(|| bad(cmd, "`material` is required: aluminum, aluminum_soft, brass, acrylic, soft_plastic, hardwood, softwood, acetal, polycarbonate, nylon, peek, fiberglass, carbon_fibre or copper"))?;
+    let material: Material = word(cmd, p, "material", "aluminum, aluminum_soft, brass, acrylic, soft_plastic, hardwood, softwood, acetal, polycarbonate, nylon, peek, fiberglass, carbon_fibre, copper or steel")?
+        .ok_or_else(|| bad(cmd, "`material` is required: aluminum, aluminum_soft, brass, acrylic, soft_plastic, hardwood, softwood, acetal, polycarbonate, nylon, peek, fiberglass, carbon_fibre, copper or steel"))?;
+    let stock = stock_param(cmd, p, material)?;
     let tier: Tier = word(cmd, p, "tier", "careful, standard or bold")?.unwrap_or_default();
     let machine = machine_named(cmd, str_(p, "machine").unwrap_or(DEFAULT_MACHINE))?;
     let threads = threads_param(cmd, p)?;
@@ -430,12 +441,14 @@ fn part_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         top: expr(p, "top").unwrap_or_else(|| Expr::new("0 mm")),
         finish_stock: expr(p, "finish_stock").unwrap_or_else(|| Expr::new("0.2 mm")),
         break_through: expr(p, "break_through").unwrap_or_else(|| Expr::new("0.2 mm")),
-        coolant: bool_(p, "coolant").unwrap_or(true),
+        // Steel is cut with an air blast, which is not the controller's to switch.
+        coolant: bool_(p, "coolant").unwrap_or(stock.is_none()),
         hold: word(cmd, p, "hold", "tabs or none")?.unwrap_or_default(),
         pockets: pockets_param(s, cmd, p)?,
         threads,
         thread_tool: mill.as_ref().map(|m| m.number),
         thread_fit: expr(p, "thread_fit").unwrap_or_else(|| Expr::new("0 mm")),
+        stock,
     };
     op.validate().map_err(|e| bad(cmd, e.to_string()))?;
     let setup = s.doc.cam.setup(&setup_name).cloned().ok_or_else(|| bad(cmd, format!("no setup `{setup_name}` (cam.setup first)")))?;
@@ -443,6 +456,7 @@ fn part_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(stop) = plan.issues.iter().find(|i| i.severity == Severity::Error) {
         return Err(bad(cmd, stop.message.clone()));
     }
+    let stock_reply = stock_told(&op, plan.steel);
     store_op(s, cmd, &setup_name, op)?;
     // Once the part is kept nothing can refuse: its new thread mill is kept with it.
     if let (Some(mill), true) = (mill, new_mill) {
@@ -450,12 +464,77 @@ fn part_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         doc.cam.tools.push(mill);
         doc.cam.tools.sort_by_key(|t| t.number);
     }
-    Ok(json!({
+    let mut out = json!({
         "setup": setup_name,
         "operation": name,
         "cuts": plan.operations.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(),
         "issues": plan.issues,
-    }))
+    });
+    if let Some(told) = stock_reply {
+        out["stock"] = told;
+    }
+    Ok(out)
+}
+
+/// A steel part's stock: `stock: {kind: blank, allowance?} | {kind: block, size: [x, y]}`, either
+/// with `drilled?`. Steel without one is a blank with 2 mm left on its edges; no other material
+/// has one. Steel has no holding tabs, pockets or threads: one asked for is refused here.
+fn stock_param(cmd: &str, p: &Value, material: Material) -> Result<Option<CamPartStock>> {
+    let given = p.get("stock").filter(|v| !v.is_null());
+    if !material.side_cuts_only() {
+        return match given {
+            Some(_) => Err(bad(cmd, "`stock` is for steel only: every other material is cut from plate")),
+            None => Ok(None),
+        };
+    }
+    if p.get("hold").and_then(Value::as_str) == Some("tabs") {
+        return Err(bad(
+            cmd,
+            "steel has no holding tabs: its outside is cut in a second program, with the part held through its openings or stuck down",
+        ));
+    }
+    for key in ["pockets", "threads"] {
+        if p.get(key).and_then(Value::as_array).is_some_and(|list| !list.is_empty()) {
+            return Err(bad(cmd, format!("steel has no {key}: it is cut in side passes only")));
+        }
+    }
+    let Some(stock) = given else {
+        return Ok(Some(CamPartStock { shape: CamStockShape::Blank { allowance: Expr::new("2 mm") }, drilled: None }));
+    };
+    if !stock.is_object() {
+        return Err(bad(cmd, "`stock` must be {kind: blank, allowance?} or {kind: block, size: [x, y]}, either with drilled?"));
+    }
+    let length = |v: Option<&Value>| v.and_then(|v| expr(&json!({"v": v}), "v"));
+    let shape = match stock.get("kind").and_then(Value::as_str) {
+        Some("blank") => match stock.get("allowance").filter(|v| !v.is_null()) {
+            None => CamStockShape::Blank { allowance: Expr::new("2 mm") },
+            Some(v) => CamStockShape::Blank { allowance: length(Some(v)).ok_or_else(|| bad(cmd, "`stock.allowance` must be a length"))? },
+        },
+        Some("block") => {
+            let size = stock.get("size").and_then(Value::as_array).filter(|a| a.len() == 2);
+            match size.map(|a| (length(a.first()), length(a.get(1)))) {
+                Some((Some(x), Some(y))) => CamStockShape::Block { size: [x, y] },
+                _ => return Err(bad(cmd, "`stock.size` must be [x, y], the block's size")),
+            }
+        }
+        _ => return Err(bad(cmd, "`stock.kind` must be blank or block")),
+    };
+    let drilled = match stock.get("drilled").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(length(Some(v)).ok_or_else(|| bad(cmd, "`stock.drilled` must be a diameter"))?),
+    };
+    Ok(Some(CamPartStock { shape, drilled }))
+}
+
+/// Where a steel part's stock is to lie in the setup's XY, as a reply tells it: its kind, its
+/// low and high corners as it was said, and how closely it must be placed.
+fn stock_told(op: &CamOperation, steel: Option<(usize, Option<[Vec2; 2]>)>) -> Option<Value> {
+    let (CamOperation::Part { stock: Some(stock), .. }, Some((_, Some([lo, hi])))) = (op, steel) else { return None };
+    let kind = match stock.shape {
+        CamStockShape::Blank { .. } => "blank",
+        CamStockShape::Block { .. } => "block",
+    };
+    Some(json!({"kind": kind, "min": [lo.x, lo.y], "max": [hi.x, hi.y], "margin": STOCK_MARGIN}))
 }
 
 /// A part's pockets: `pockets: [{sketch | faces | outer | regions, depth}]`.
@@ -568,7 +647,7 @@ fn plan_op(
     tool: &Tool,
     thread_mill: Option<&Tool>,
     machine: &MachineProfile,
-) -> std::result::Result<Planned, String> {
+) -> std::result::Result<PartPlan, String> {
     let CamOperation::Part {
         name,
         geometry,
@@ -583,12 +662,46 @@ fn plan_op(
         pockets,
         threads,
         thread_fit,
+        stock,
         ..
     } = op
     else {
         return Err(format!("`{}` is not a part operation", op.name()));
     };
     let regions = resolve_geometry(s, setup, geometry)?;
+    // The cuts and what is said of them are named after the part.
+    let named = |operations: Vec<Operation>, issues: Vec<Issue>, steel| {
+        let mut plan = PartPlan { operations, issues, steel };
+        for o in &mut plan.operations {
+            o.name = format!("{name}: {}", o.name);
+        }
+        for i in &mut plan.issues {
+            i.at = Some(match i.at.take() {
+                Some(at) => format!("{name}: {at}"),
+                None => name.clone(),
+            });
+        }
+        plan
+    };
+    // Steel is planned from its stock, in side passes: its openings' cuts, then its outside's.
+    if let Some(stock) = stock {
+        let shape = match &stock.shape {
+            CamStockShape::Blank { allowance } => Stock::Blank { allowance: eval_len(s, allowance, "stock.allowance")? },
+            CamStockShape::Block { size: [x, y] } => Stock::Block { size: [eval_len(s, x, "stock.size")?, eval_len(s, y, "stock.size")?] },
+        };
+        let mut cut = SteelCut::new(eval_len(s, thickness, "thickness")?, shape);
+        cut.tier = *tier;
+        cut.top = eval_len(s, top, "top")?;
+        cut.break_through = eval_len(s, break_through, "break_through")?;
+        cut.coolant = *coolant;
+        cut.drilled = match &stock.drilled {
+            Some(drilled) => Some(eval_len(s, drilled, "stock.drilled")?),
+            None => None,
+        };
+        let plan = plan_steel(&regions, tool, &cut, machine).map_err(|e| e.to_string())?;
+        let holes = plan.holes.len();
+        return Ok(named(plan.holes.into_iter().chain(plan.outside).collect(), plan.issues, Some((holes, plan.stock_box))));
+    }
     let mut cut = PartCut::new(*material, eval_len(s, thickness, "thickness")?);
     cut.tier = *tier;
     cut.top = eval_len(s, top, "top")?;
@@ -615,17 +728,17 @@ fn plan_op(
             Some(Threading { holes, tool: mill.clone(), fit: eval_len(s, thread_fit, "thread_fit")? })
         }
     };
-    let mut plan = plan_part_threaded(&regions, &recesses, threading.as_ref(), tool, &cut, machine).map_err(|e| e.to_string())?;
-    for o in &mut plan.operations {
-        o.name = format!("{name}: {}", o.name);
-    }
-    for i in &mut plan.issues {
-        i.at = Some(match i.at.take() {
-            Some(at) => format!("{name}: {at}"),
-            None => name.clone(),
-        });
-    }
-    Ok(plan)
+    let plan = plan_part_threaded(&regions, &recesses, threading.as_ref(), tool, &cut, machine).map_err(|e| e.to_string())?;
+    Ok(named(plan.operations, plan.issues, None))
+}
+
+/// A part's cuts in the order they are made and what is said of them. Of a steel part, also how
+/// many of the cuts are its openings' (its first program; the rest are its outside's) and where
+/// its stock is to lie.
+struct PartPlan {
+    operations: Vec<Operation>,
+    issues: Vec<Issue>,
+    steel: Option<(usize, Option<[Vec2; 2]>)>,
 }
 
 fn parse_side(cmd: &str, side: &str) -> Result<CamSide> {
@@ -799,6 +912,15 @@ fn post_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             ),
         ));
     }
+    // A steel part's two programs have a change of hold between them.
+    let stage = match p.get("stage") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_str() {
+            Some("holes") => Some(false),
+            Some("outside") => Some(true),
+            _ => return Err(bad(cmd, "`stage` must be holes or outside")),
+        },
+    };
     let machine = match str_(p, "machine") {
         Some(name) => Some(machine_named(cmd, name)?),
         // A part's feeds are a machine's, so its program is written for one.
@@ -823,7 +945,26 @@ fn post_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                     Some(n) => Some(s.doc.cam.tool(*n).cloned().ok_or_else(|| bad(cmd, format!("operation `{}` needs tool {n}", op.name())))?),
                     None => None,
                 };
-                let plan = plan_op(s, &setup, op, &tool, mill.as_ref(), m).map_err(|e| bad(cmd, format!("operation `{}`: {e}", op.name())))?;
+                let mut plan = plan_op(s, &setup, op, &tool, mill.as_ref(), m).map_err(|e| bad(cmd, format!("operation `{}`: {e}", op.name())))?;
+                if let Some((holes, _)) = plan.steel
+                    && holes > 0
+                    && holes < plan.operations.len()
+                {
+                    let outside = plan.operations.split_off(holes);
+                    match stage {
+                        Some(true) => plan.operations = outside,
+                        Some(false) => {}
+                        None => {
+                            return Err(bad(
+                                cmd,
+                                format!(
+                                    "operation `{}` is of steel, cut as two programs with a change of hold between them: post one at a time with `stage` (holes, then outside)",
+                                    op.name()
+                                ),
+                            ));
+                        }
+                    }
+                }
                 program.operations.extend(plan.operations);
                 planning.extend(plan.issues);
                 continue;
@@ -997,6 +1138,9 @@ fn cut_out_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         }
         (None, None) => return Err(bad(cmd, "give `tool` (a defined tool's number) or `tool_diameter`")),
     };
+    let material: Material = word(cmd, p, "material", "aluminum, aluminum_soft, brass, acrylic, soft_plastic, hardwood, softwood, acetal, polycarbonate, nylon, peek, fiberglass, carbon_fibre, copper or steel")?
+        .ok_or_else(|| bad(cmd, "`material` is required: aluminum, aluminum_soft, brass, acrylic, soft_plastic, hardwood, softwood, acetal, polycarbonate, nylon, peek, fiberglass, carbon_fibre, copper or steel"))?;
+    let stock = stock_param(cmd, p, material)?;
     let threads = threads_param(cmd, p)?;
     let (mill, new_mill) = match threads.is_empty() {
         true => (None, false),
@@ -1016,8 +1160,6 @@ fn cut_out_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     if setup.operations.len() >= MAX_OPS && !setup.operations.iter().any(|o| o.name() == name) {
         return Err(bad(cmd, format!("a setup has at most {MAX_OPS} operations")));
     }
-    let material: Material = word(cmd, p, "material", "aluminum, aluminum_soft, brass, acrylic, soft_plastic, hardwood, softwood, acetal, polycarbonate, nylon, peek, fiberglass, carbon_fibre or copper")?
-        .ok_or_else(|| bad(cmd, "`material` is required: aluminum, aluminum_soft, brass, acrylic, soft_plastic, hardwood, softwood, acetal, polycarbonate, nylon, peek, fiberglass, carbon_fibre or copper"))?;
     let op = CamOperation::Part {
         name: name.clone(),
         tool: tool.number,
@@ -1028,26 +1170,44 @@ fn cut_out_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         top: expr(p, "top").unwrap_or_else(|| Expr::new("0 mm")),
         finish_stock: expr(p, "finish_stock").unwrap_or_else(|| Expr::new("0.2 mm")),
         break_through: expr(p, "break_through").unwrap_or_else(|| Expr::new("0.2 mm")),
-        coolant: bool_(p, "coolant").unwrap_or(true),
+        // Steel is cut with an air blast, which is not the controller's to switch.
+        coolant: bool_(p, "coolant").unwrap_or(stock.is_none()),
         hold: word(cmd, p, "hold", "tabs or none")?.unwrap_or_default(),
         pockets: pockets_param(s, cmd, p)?,
         threads,
         thread_tool: mill.as_ref().map(|m| m.number),
         thread_fit: expr(p, "thread_fit").unwrap_or_else(|| Expr::new("0 mm")),
+        stock,
     };
     op.validate().map_err(|e| bad(cmd, e.to_string()))?;
     // Everything is planned, written and checked before the design is touched.
     let plan = plan_op(s, &setup, &op, &tool, mill.as_ref(), &machine).map_err(|e| bad(cmd, e))?;
     let told =
         |ops: &[Operation]| -> Vec<Value> { ops.iter().map(|o| json!({"name": o.name, "rpm": o.spindle_rpm, "feed": top_feed(&o.path)})).collect() };
-    // One program a cutter: this machine changes tools by hand, and each cutter is zeroed anew.
-    let (cut_ops, thread_ops): (Vec<Operation>, Vec<Operation>) = plan.operations.into_iter().partition(|o| o.tool.number == tool.number);
+    let stock_reply = stock_told(&op, plan.steel);
+    // A second program where the work is stopped between two lots of cuts. One a cutter: this
+    // machine changes tools by hand, and each cutter is zeroed anew. Of steel, the openings' and
+    // then the outside's, the same cutter's: the hold is changed between them.
+    let steel = plan.steel.is_some();
+    let (cut_ops, thread_ops): (Vec<Operation>, Vec<Operation>) = match plan.steel {
+        Some((holes, _)) if holes > 0 => {
+            let mut first = plan.operations;
+            let second = first.split_off(holes.min(first.len()));
+            (first, second)
+        }
+        Some(_) => (plan.operations, Vec::new()),
+        None => plan.operations.into_iter().partition(|o| o.tool.number == tool.number),
+    };
     let (thread_issues, issues): (Vec<Issue>, Vec<Issue>) =
         plan.issues.into_iter().partition(|i| i.at.as_deref().is_some_and(|at| thread_ops.iter().any(|o| o.name == at)));
-    let program = Program { name: name.clone(), operations: cut_ops, work_offset: Some(setup.work_offset) };
-    // Its name is the file's first line (a comment of at most 80 characters): what must have run before it.
+    // What the second program is called in the reply, and the two files' tags.
+    let (second_key, tags) = if steel { ("outside", STEEL_TAGS) } else { ("thread", THREAD_TAGS) };
+    // A program's name is its file's first line (a comment of at most 80 characters): what must
+    // have run before it, or must not have.
+    let first_name = if steel && !thread_ops.is_empty() { format!("{name} holes: run before the outside file") } else { name.clone() };
+    let program = Program { name: first_name, operations: cut_ops, work_offset: Some(setup.work_offset) };
     let threading = (!thread_ops.is_empty()).then(|| Program {
-        name: format!("{name} threads: run after the cut file"),
+        name: if steel { format!("{name} outside: run after the holes file") } else { format!("{name} threads: run after the cut file") },
         operations: thread_ops,
         work_offset: Some(setup.work_offset),
     });
@@ -1083,11 +1243,14 @@ fn cut_out_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     out["operation"] = json!(name);
     out["tool"] = json!(tool);
     out["cuts"] = json!(told(&program.operations));
+    if let Some(told) = stock_reply {
+        out["stock"] = told;
+    }
     let mut thread_out = match &threading {
         Some(program) => {
             let mut reply = write_program(cmd, program, &post, Some(&machine), thread_issues, None, None)?;
             reply["name"] = json!(program.name);
-            reply["tool"] = json!(mill);
+            reply["tool"] = if steel { json!(tool) } else { json!(mill) };
             reply["cuts"] = json!(told(&program.operations));
             Some(reply)
         }
@@ -1096,7 +1259,7 @@ fn cut_out_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let mut written: Vec<(String, String)> = Vec::new();
     if let Some(chosen) = base {
         // A file of the pair chosen again is that pair, not a pair named after it.
-        let base = if thread_out.is_some() { untagged_path(chosen, &["-1-cut", "-2-thread"]) } else { chosen.to_string() };
+        let base = if thread_out.is_some() { untagged_path(chosen, &tags) } else { chosen.to_string() };
         let mut file = |reply: &mut Value, tag: &str| -> Result<()> {
             let file = if tag.is_empty() { base.clone() } else { tagged_path(&base, tag) };
             solidcraft_io::vfs::check(&file).map_err(|e| crate::EngineError::Other(e.to_string()))?;
@@ -1106,27 +1269,24 @@ fn cut_out_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         };
         match thread_out.as_mut() {
             Some(reply) => {
-                file(&mut out, "-1-cut")?;
-                file(reply, "-2-thread")?;
+                file(&mut out, tags[0])?;
+                file(reply, tags[1])?;
             }
             None => file(&mut out, "")?,
         }
-        // A program of the part's other kind left beside these would be run with the wrong
-        // companion: a thread file in holes this program does not bore, or the reverse. It is
-        // said; nothing is deleted.
-        let stale: Vec<String> = match thread_out {
-            Some(_) => vec![base.clone()],
-            None => vec![tagged_path(&base, "-1-cut"), tagged_path(&base, "-2-thread")],
-        };
+        // A program of the part cut another way left beside these would be run with the wrong
+        // companion: a thread file in holes this program does not bore, an outside whose
+        // openings were never cut, or the reverse. It is said; nothing is deleted.
+        let stale: Vec<String> =
+            std::iter::once(base.clone()).chain(THREAD_TAGS.iter().chain(&STEEL_TAGS).map(|tag| tagged_path(&base, tag))).collect();
         for old in stale.iter().filter(|f| solidcraft_io::vfs::exists(f) && !written.iter().any(|(w, _)| w == *f)) {
             let file = std::path::Path::new(old).file_name().map_or_else(|| old.clone(), |n| n.to_string_lossy().into_owned());
             let issue = Issue {
                 severity: Severity::Warning,
                 at: Some(name.clone()),
                 message: format!(
-                    "{file} is beside {}: an older program of this part {} threads, which does not go with what is written now. Delete it",
-                    if thread_out.is_some() { "these files" } else { "this file" },
-                    if thread_out.is_some() { "without" } else { "with" }
+                    "{file} is beside {}: an older program of this part, cut another way, which does not go with what is written now. Delete it",
+                    if thread_out.is_some() { "these files" } else { "this file" }
                 ),
             };
             if let Some(list) = out["issues"].as_array_mut() {
@@ -1138,7 +1298,7 @@ fn cut_out_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         solidcraft_io::write_atomic(std::path::Path::new(file), gcode.as_bytes(), false).map_err(|e| crate::EngineError::Other(e.to_string()))?;
     }
     if let Some(reply) = thread_out {
-        out["thread"] = reply;
+        out[second_key] = reply;
     }
     if let Some(paths) = paths {
         out["paths"] = json!(paths);
@@ -1211,6 +1371,11 @@ fn cutter_param(s: &Session, cmd: &str, p: &Value, prefix: &str, number: u32, ki
     tool.validate().map_err(|e| bad(cmd, e.to_string()))?;
     Ok(Some(tool))
 }
+
+/// What is put before the extension of the two files of a part with threads.
+const THREAD_TAGS: [&str; 2] = ["-1-cut", "-2-thread"];
+/// And of a steel part's: its openings, then its outside.
+const STEEL_TAGS: [&str; 2] = ["-1-holes", "-2-outside"];
 
 /// `path` without one of `tags` at the end of its name: `part-1-cut.nc` gives `part.nc`.
 fn untagged_path(path: &str, tags: &[&str]) -> String {
@@ -1415,7 +1580,7 @@ fn word<T: serde::de::DeserializeOwned>(cmd: &str, p: &Value, k: &str, choices: 
 fn feeds_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "cam.feeds";
     let machine = machine_named(cmd, str_(p, "machine").unwrap_or("flexihal-router"))?;
-    let materials = "aluminum, aluminum_soft, brass, acrylic, soft_plastic, hardwood, softwood, acetal, polycarbonate, nylon, peek, fiberglass, carbon_fibre, copper";
+    let materials = "aluminum, aluminum_soft, brass, acrylic, soft_plastic, hardwood, softwood, acetal, polycarbonate, nylon, peek, fiberglass, carbon_fibre, copper, steel";
     let material: Material = word(cmd, p, "material", materials)?.ok_or_else(|| bad(cmd, format!("`material` is required ({materials})")))?;
     let kinds = "slot, pocket, adaptive, finish, bore";
     let kind: CutKind = word(cmd, p, "kind", kinds)?.ok_or_else(|| bad(cmd, format!("`kind` is required ({kinds})")))?;
@@ -1630,7 +1795,8 @@ fn resolve_geometry(s: &Session, setup: &CamSetup, source: &CamGeometry) -> std:
                 let (index, ..) = solidcraft_doc::naming::face_on_body(body, &face.name, face.at_vec())
                     .ok_or_else(|| format!("its face on `{}` is gone", face.body))?;
                 let plane = body.body.planar_face(index).ok_or("a picked face is not planar")?;
-                let resolved = resolve_face_indices(&state, &plane, LinkKind::Project, &face.body, &[index], &Default::default(), None).map_err(|e| e.to_string())?;
+                let resolved = resolve_face_indices(&state, &plane, LinkKind::Project, &face.body, &[index], &Default::default(), None)
+                    .map_err(|e| e.to_string())?;
                 let region = outline(&resolved.geom)?;
                 regions.extend(to_setup(&plane, &frame, &[region])?);
             }
@@ -1736,11 +1902,11 @@ fn setup_json(setup: &CamSetup) -> Value {
                 "params": params, "cut": cut, "spindle_rpm": spindle_rpm, "coolant": coolant,
             }),
             CamOperation::Part {
-                name, tool, geometry, material, thickness, tier, top, finish_stock, break_through, coolant, hold, pockets, threads, thread_tool, thread_fit,
+                name, tool, geometry, material, thickness, tier, top, finish_stock, break_through, coolant, hold, pockets, threads, thread_tool, thread_fit, stock,
             } => json!({
                 "type": "part", "name": name, "tool": tool, "geometry": geometry, "material": material, "thickness": thickness,
                 "tier": tier, "top": top, "finish_stock": finish_stock, "break_through": break_through, "coolant": coolant, "hold": hold,
-                "pockets": pockets, "threads": threads, "thread_tool": thread_tool, "thread_fit": thread_fit,
+                "pockets": pockets, "threads": threads, "thread_tool": thread_tool, "thread_fit": thread_fit, "stock": stock,
             }),
         }).collect::<Vec<_>>(),
     })
@@ -2640,5 +2806,134 @@ mod tests {
         let gcode = posted["gcode"].as_str().unwrap();
         assert!(gcode.contains("G2 ") || gcode.contains("G3 "), "{gcode}");
         assert!(posted["readback"]["within"].as_bool().unwrap());
+    }
+    /// A 30 x 20 mm plate with a 10 mm hole, drawn; the sketch's id.
+    fn steel_tab(s: &mut Session) -> u64 {
+        run(s, "sketch.create", json!({"plane": "XY"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 20]}));
+        run(s, "sketch.circle.center", json!({"center": [15, 10], "radius": 5}));
+        let sketch = s.active_sketch.expect("sketch");
+        run(s, "sketch.finish", json!({}));
+        sketch
+    }
+
+    #[test]
+    fn a_steel_part_is_two_programs_the_openings_then_the_outside() {
+        let mut s = Session::default();
+        steel_tab(&mut s);
+        let ask = json!({
+            "material": "steel", "thickness": 3, "tool_diameter": 3, "flutes": 4, "flute_length": 9,
+            "stock": {"kind": "block", "size": [36, 26], "drilled": 7},
+        });
+        let dir = std::env::temp_dir().join(format!("solidcraft-cam-steel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A file of the other kinds of program is beside where this one is written.
+        std::fs::write(dir.join("tab-1-cut.nc"), "old").unwrap();
+        let mut with_path = ask.clone();
+        with_path["path"] = json!(dir.join("tab.nc").to_string_lossy());
+        with_path["paths"] = json!(true);
+        let out = run(&mut s, "cam.cut_out", with_path);
+        // The reply's own program is the openings'; `outside` is the second. Each is told its cuts.
+        let names = |reply: &Value| reply["cuts"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let op = out["operation"].as_str().unwrap().to_string();
+        assert_eq!(names(&out), [format!("{op}: Opening 1 clear"), format!("{op}: Opening 1 finish")]);
+        assert_eq!(names(&out["outside"]), [format!("{op}: Outside clear"), format!("{op}: Outside finish")]);
+        // The side passes at their recipe's feed, the outside's lap at its own.
+        let near = |told: &Value, feed: f64| told.as_f64().is_some_and(|f| (f - feed).abs() < 1e-6);
+        assert_eq!(out["cuts"][0]["rpm"].as_f64(), Some(12000.0));
+        assert!(
+            near(&out["cuts"][0]["feed"], 1130.0) && near(&out["outside"]["cuts"][1]["feed"], 1340.0),
+            "{} / {}",
+            out["cuts"],
+            out["outside"]["cuts"]
+        );
+        // Where the block is to lie, as it was said, and how closely.
+        assert_eq!(out["stock"], json!({"kind": "block", "min": [-3.0, -3.0], "max": [33.0, 23.0], "margin": 1.0}));
+        // Two files, tagged in the order they are run; each is its reply's program, checked.
+        let (first, second) = (dir.join("tab-1-holes.nc"), dir.join("tab-2-outside.nc"));
+        assert_eq!((out["path"].as_str(), out["outside"]["path"].as_str()), (first.to_str(), second.to_str()));
+        assert_eq!(Some(std::fs::read_to_string(&first).unwrap().as_str()), out["gcode"].as_str());
+        let outside = std::fs::read_to_string(&second).unwrap();
+        assert_eq!(Some(outside.as_str()), out["outside"]["gcode"].as_str());
+        assert!(!dir.join("tab.nc").exists());
+        assert!(
+            outside.lines().next().unwrap().contains("outside") && outside.contains("S12000") && outside.trim_end().ends_with("M30"),
+            "{}",
+            outside.lines().take(3).collect::<Vec<_>>().join(" / ")
+        );
+        // No coolant code unless it is asked for: steel is cut with an air blast.
+        assert!(!outside.contains("M8"));
+        assert!(out["readback"]["within"].as_bool().unwrap() && out["outside"]["readback"]["within"].as_bool().unwrap());
+        // The plan's warnings are told with the first program, the stale file among them; nothing stops it.
+        let warned = |what: &str| out["issues"].as_array().unwrap().iter().any(|i| i["message"].as_str().unwrap().contains(what));
+        assert!(warned("hold the part through its openings") && warned("tab-1-cut.nc is beside these files"), "{}", out["issues"]);
+        // The paths of both programs are told to draw.
+        assert_eq!(out["paths"].as_array().map(Vec::len), Some(4));
+        // The part is kept with its stock, and no coolant.
+        let listed = run(&mut s, "cam.list", json!({}));
+        let kept = &listed["setups"][0]["operations"][0];
+        assert_eq!(
+            (&kept["material"], &kept["stock"], &kept["coolant"]),
+            (&json!("steel"), &json!({"kind": "block", "size": ["36", "26"], "drilled": "7"}), &json!(false))
+        );
+
+        // Posting the setup: a program at a time.
+        let unstaged = s.execute("cam.post", &json!({"setup": "Router"})).unwrap_err().to_string();
+        assert!(unstaged.contains("`stage`") && unstaged.contains("holes") && unstaged.contains("outside"), "{unstaged}");
+        let posted = run(&mut s, "cam.post", json!({"setup": "Router", "stage": "outside"}));
+        let text = posted["gcode"].as_str().unwrap();
+        assert!(text.contains("Outside finish") && !text.contains("Opening 1"), "{}", text.lines().take(12).collect::<Vec<_>>().join(" / "));
+        assert_eq!(posted["operations"].as_u64(), Some(2));
+        let posted = run(&mut s, "cam.post", json!({"setup": "Router", "stage": "holes"}));
+        let text = posted["gcode"].as_str().unwrap();
+        assert!(text.contains("Opening 1 finish") && !text.contains("Outside"), "{}", text.lines().take(12).collect::<Vec<_>>().join(" / "));
+        let wrong = s.execute("cam.post", &json!({"setup": "Router", "stage": "both"})).unwrap_err().to_string();
+        assert!(wrong.contains("`stage` must be holes or outside"), "{wrong}");
+
+        // Steel without a stock told is a blank with 2 mm on every edge; a part with no opening the
+        // cutter starts in is one program, with no tag in its file's name.
+        let mut plain = json!({"material": "steel", "thickness": 3, "tool_diameter": 3, "flutes": 4, "flute_length": 9, "dry_run": true});
+        let dry = run(&mut s, "cam.cut_out", plain.clone());
+        assert_eq!(dry["stock"], json!({"kind": "blank", "min": [-2.0, -2.0], "max": [32.0, 22.0], "margin": 1.0}));
+        assert!(dry["outside"].is_null() && names(&dry) == [format!("{op}: Outside clear"), format!("{op}: Outside finish")], "{}", dry["cuts"]);
+        assert!(
+            dry["issues"].as_array().unwrap().iter().any(|i| i["message"].as_str().unwrap().contains("drill Ø7 mm or more at X 15 Y 10")),
+            "{}",
+            dry["issues"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // What steel does not take is refused before anything is planned.
+        plain["dry_run"] = json!(true);
+        for (key, value, why) in [
+            ("hold", json!("tabs"), "holding tabs"),
+            ("threads", json!([{"at": [15, 10], "thread": "M6"}]), "threads"),
+            ("pockets", json!([{"sketch": 1, "depth": 1}]), "pockets"),
+            ("stock", json!({"kind": "billet"}), "`stock.kind` must be blank or block"),
+            ("stock", json!({"kind": "block"}), "`stock.size`"),
+            ("stock", json!({"kind": "block", "size": [36]}), "`stock.size`"),
+            ("stock", json!({"kind": "blank", "allowance": ""}), "`stock.allowance`"),
+            ("stock", json!({"kind": "blank", "drilled": [7]}), "`stock.drilled`"),
+            ("stock", json!("blank"), "`stock` must be"),
+        ] {
+            let mut bad = plain.clone();
+            bad[key] = value;
+            let refused = s.execute("cam.cut_out", &bad).unwrap_err().to_string();
+            assert!(refused.contains(why), "{key}: {refused}");
+        }
+        // A stock is steel's alone, and a plan that stops is an error that says why.
+        let mut alu = plain.clone();
+        (alu["material"], alu["stock"]) = (json!("aluminum"), json!({"kind": "blank"}));
+        assert!(s.execute("cam.cut_out", &alu).unwrap_err().to_string().contains("`stock` is for steel"));
+        let mut fat = plain.clone();
+        fat["tool_diameter"] = json!(6);
+        let fast = s.execute("cam.cut_out", &fat).unwrap_err().to_string();
+        assert!(fast.contains("226 m/min"), "{fast}");
+        // The feeds command gives steel its side pass, and no slot.
+        let side = run(&mut s, "cam.feeds", json!({"material": "steel", "kind": "adaptive", "diameter": 3, "flutes": 4}));
+        assert_eq!((side["recipe"]["rpm"].as_f64(), side["recipe"]["feed"].as_f64()), (Some(12000.0), Some(1130.0)));
+        assert!(
+            s.execute("cam.feeds", &json!({"material": "steel", "kind": "slot", "diameter": 3})).unwrap_err().to_string().contains("side passes")
+        );
     }
 }
