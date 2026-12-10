@@ -1,12 +1,12 @@
 use std::f64::consts::PI;
 
-use solidcore_record::{Loop2, Region2, Vec2, Vec3};
+use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::router::auto::{Hold, PartCut, Planned, Pocket, ThreadedHole, Threading, plan_part, plan_part_threaded, plan_part_with, round_holes};
 use crate::router::feeds::{CutKind, FeedRequest, Material, Recipe, Tier, chip_thinning, recipe};
 use crate::router::solid::{SolidCut, plan_solid};
-use crate::router::steel::{CLEAR_STOP, LAP_STOP, MARGIN, SKIN, SteelCut, SteelPlan, Stock, TURN, plan_steel};
+use crate::router::steel::{CLEAR_STOP, Flip, LAP_STOP, MARGIN, OVERLAP, PIN_DEPTH, SKIN, SteelCut, SteelPlan, Stock, TURN, mirrored, plan_steel};
 use crate::router::threads::{THREADS, find, thread_feed};
 use crate::router::{MachineProfile, Severity, check_program, check_text, check_travel};
 use crate::*;
@@ -1678,4 +1678,164 @@ fn steel_refuses_the_wrong_cutter_and_hostile_values_without_planning_or_panicki
     // The stock's two kinds are told apart by `kind` when read.
     assert_eq!(serde_json::from_str::<Stock>(r#"{"kind":"blank","allowance":2.0}"#).unwrap(), Stock::Blank { allowance: 2.0 });
     assert_eq!(serde_json::from_str::<Stock>(r#"{"kind":"block","size":[80.0,60.0]}"#).unwrap(), Stock::Block { size: [80.0, 60.0] });
+}
+
+/// A 40 × 30 mm plate with two 10 mm holes and an 8 mm one, for cutting from both sides.
+fn thick_part() -> [Region2; 1] {
+    [Region2 {
+        outer: Loop2::polygon(&[v(0.0, 0.0), v(40.0, 0.0), v(40.0, 30.0), v(0.0, 30.0)]),
+        holes: [(10.0, 15.0, 5.0), (30.0, 15.0, 5.0), (20.0, 8.0, 4.0)].iter().map(|&(x, y, r)| Loop2::circle(v(x, y), r).reversed()).collect(),
+    }]
+}
+
+/// The lowest height an operation cuts at.
+fn lowest(op: &Operation) -> f64 {
+    op.path.stats().lowest_z.unwrap()
+}
+
+/// A part thicker than the cutter's flutes is cut half from each side: the part as drawn, then
+/// the part turned over left to right on two pins, whose holes in the board are a program of
+/// their own.
+#[test]
+fn a_thick_steel_part_is_cut_half_from_each_side_on_two_pins() {
+    let (m, part, tool) = (machine(), thick_part(), steel_cutter(3.0));
+    let mut cut = SteelCut::new(12.0, Stock::Block { size: [46.0, 36.0] });
+    cut.drilled = Some(7.0);
+    cut.flip = Some(Flip { pins: None, pin_diameter: 8.0 });
+    let plan = plan_steel(&part, &tool, &cut, &m).unwrap();
+    assert!(told(&plan, Severity::Error).is_empty(), "{:?}", plan.issues);
+    // Both sides: the openings' cuts and the outside's, each half the thickness and the overlap deep.
+    let flipped = plan.flipped.as_ref().expect("a second side");
+    let names = |ops: &[Operation]| ops.iter().map(|o| o.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&plan.outside), ["Outside clear", "Outside finish"]);
+    assert_eq!(names(&flipped.outside), ["Outside clear, flipped", "Outside finish, flipped"]);
+    assert_eq!((plan.holes.len(), flipped.holes.len()), (6, 6));
+    assert!(flipped.holes.iter().all(|o| o.name.starts_with("Opening ") && o.name.ends_with(", flipped")), "{:?}", names(&flipped.holes));
+    let deep = -(6.0 + OVERLAP);
+    for op in plan.holes.iter().chain(&plan.outside).chain(&flipped.holes).chain(&flipped.outside) {
+        close(lowest(op), deep, 1e-9);
+        assert_eq!((op.spindle_rpm, op.coolant), (12000.0, false), "{}", op.name);
+    }
+    // The second side is the part mirrored about the middle of its box: every opening's cuts lie
+    // in its mirrored opening, and the first side's in the opening as drawn.
+    let inside = |op: &Operation, holes: &[(f64, f64, f64)]| {
+        let cuts: Vec<Vec2> = op.path.points(0.1).into_iter().filter(|(p, cutting)| *cutting && p.z < -1e-9).map(|(p, _)| v(p.x, p.y)).collect();
+        !cuts.is_empty() && holes.iter().any(|&(x, y, r)| cuts.iter().all(|p| p.dist(v(x, y)) <= r - 1.5 + 1e-6))
+    };
+    let (drawn, turned) = ([(10.0, 15.0, 5.0), (30.0, 15.0, 5.0), (20.0, 8.0, 4.0)], [(30.0, 15.0, 5.0), (10.0, 15.0, 5.0), (20.0, 8.0, 4.0)]);
+    assert!(plan.holes.iter().all(|op| inside(op, &drawn)) && flipped.holes.iter().all(|op| inside(op, &turned)));
+    // The stock lies in the same place both ways up, and both sides' cuts are measured.
+    assert_eq!(plan.stock_box, Some([v(-3.0, -3.0), v(43.0, 33.0)]));
+    assert_eq!(plan.measured.len(), 8, "{:?}", plan.measured);
+    assert!(plan.measured.iter().all(|(_, passes, lap)| *passes <= CLEAR_STOP && *lap <= LAP_STOP), "{:?}", plan.measured);
+    // The pins stand in the two round openings farthest apart, turned over: their holes are bored
+    // in the board there, 8 mm deep from the board's top and no deeper.
+    let places = plan.pin_places.expect("where the pins stand");
+    assert!(places.contains(&v(30.0, 15.0)) && places.contains(&v(10.0, 15.0)), "{places:?}");
+    assert_eq!(names(&plan.pins), ["Pin hole 1", "Pin hole 2"]);
+    for (op, at) in plan.pins.iter().zip(places) {
+        close(lowest(op), -PIN_DEPTH, 1e-9);
+        let far =
+            op.path.points(0.05).into_iter().filter(|(p, cutting)| *cutting && p.z < -1e-9).map(|(p, _)| v(p.x, p.y).dist(at)).fold(0.0, f64::max);
+        close(far, 4.0 - 1.5, 0.01);
+        assert!(op.spindle_rpm >= 12000.0 && !op.coolant, "{}", op.name);
+    }
+    // What the plan says of the pins: how high they may stand, and the play of an 8 mm pin in a 10 mm hole.
+    let warned = told(&plan, Severity::Warning);
+    assert!(warned.iter().any(|w| w.contains("at most 5 mm above the board")), "{warned:?}");
+    assert!(warned.iter().any(|w| w.contains("Ø8 mm pin") && w.contains("2 mm of play")), "{warned:?}");
+    assert!(warned.iter().any(|w| w.contains("turned over")), "{warned:?}");
+    // The pins named: the 8 mm hole and one of the others, as drawn.
+    cut.flip = Some(Flip { pins: Some([v(20.0, 8.0), v(10.0, 15.0)]), pin_diameter: 8.0 });
+    let named = plan_steel(&part, &tool, &cut, &m).unwrap();
+    assert!(told(&named, Severity::Error).is_empty(), "{:?}", named.issues);
+    assert_eq!(named.pin_places, Some([v(20.0, 8.0), v(30.0, 15.0)]));
+}
+
+/// A flip is offered when the cutter does not reach through, left out when it does, and refused
+/// when the part cannot be turned over on pins as asked.
+#[test]
+fn a_steel_flip_is_offered_refused_or_not_needed_as_the_part_is() {
+    let (m, part, tool) = (machine(), thick_part(), steel_cutter(3.0));
+    let mut cut = SteelCut::new(12.0, Stock::Block { size: [46.0, 36.0] });
+    cut.drilled = Some(7.0);
+    let stopped = |plan: &SteelPlan, what: &[&str]| {
+        let errors = told(plan, Severity::Error);
+        assert!(steel_cuts(plan) == (vec![], vec![]) && plan.flipped.is_none() && plan.pins.is_empty(), "{:?}", plan.issues);
+        assert!(errors.len() == 1 && what.iter().all(|w| errors[0].contains(w)), "{errors:?} lacks {what:?}");
+    };
+    // Too deep for the flutes from one side: the plan stops and offers the flip.
+    stopped(&plan_steel(&part, &tool, &cut, &m).unwrap(), &["12.2 mm deep", "9 mm of flute", "from both sides"]);
+    // Too deep from both sides: no flip is offered, and one asked for is refused.
+    let mut slab = cut;
+    slab.thickness = 30.0;
+    let e = told(&plan_steel(&part, &tool, &slab, &m).unwrap(), Severity::Error);
+    assert!(e.len() == 1 && !e[0].contains("from both sides"), "{e:?}");
+    slab.flip = Some(Flip { pins: None, pin_diameter: 8.0 });
+    stopped(&plan_steel(&part, &tool, &slab, &m).unwrap(), &["15.5 mm", "each side"]);
+    // What cannot be turned over on pins as asked.
+    let flip = |pins: Option<[Vec2; 2]>, pin: f64| {
+        let mut asked = cut;
+        asked.flip = Some(Flip { pins, pin_diameter: pin });
+        asked
+    };
+    stopped(&plan_steel(&part, &tool, &flip(Some([v(10.0, 15.0), v(25.0, 25.0)]), 8.0), &m).unwrap(), &["X 25 Y 25", "no round opening"]);
+    stopped(&plan_steel(&part, &tool, &flip(Some([v(10.0, 15.0), v(10.0, 15.0)]), 8.0), &m).unwrap(), &["two different"]);
+    stopped(&plan_steel(&part, &tool, &flip(None, 11.0), &m).unwrap(), &["Ø11 mm pin", "Ø10 mm"]);
+    stopped(&plan_steel(&part, &tool, &flip(None, 3.0), &m).unwrap(), &["4.5 mm"]);
+    let one = [Region2 { outer: part[0].outer.clone(), holes: vec![part[0].holes[0].clone()] }];
+    stopped(&plan_steel(&one, &tool, &flip(None, 8.0), &m).unwrap(), &["two round openings"]);
+    // Undrilled, no opening is cut, so none can take a pin.
+    let mut bare = flip(None, 8.0);
+    bare.drilled = None;
+    stopped(&plan_steel(&part, &tool, &bare, &m).unwrap(), &["two round openings"]);
+    for bad in [f64::NAN, f64::INFINITY, -1.0, 0.0, 1.0e9] {
+        assert!(plan_steel(&part, &tool, &flip(None, bad), &m).is_err(), "pin {bad}");
+        assert!(plan_steel(&part, &tool, &flip(Some([v(bad * 1.0e6, 0.0), v(10.0, 15.0)]), 8.0), &m).is_err() || bad == 0.0, "pin at {bad}");
+    }
+    // A flip asked of a part the cutter reaches through is not made: one side, no pins, and a note.
+    let mut thin = SteelCut::new(3.0, Stock::Block { size: [46.0, 36.0] });
+    thin.drilled = Some(7.0);
+    thin.flip = Some(Flip { pins: None, pin_diameter: 8.0 });
+    let plan = plan_steel(&part, &tool, &thin, &m).unwrap();
+    assert!(told(&plan, Severity::Error).is_empty() && plan.flipped.is_none() && plan.pins.is_empty() && plan.pin_places.is_none());
+    assert_eq!(steel_cuts(&plan).1, ["Outside clear", "Outside finish"]);
+    assert!(told(&plan, Severity::Warning).iter().any(|w| w.contains("from one side")), "{:?}", plan.issues);
+    close(lowest(&plan.outside[0]), -3.2, 1e-9);
+}
+
+#[test]
+fn mirrored_outlines_keep_their_sense_and_their_arcs() {
+    let rounded = Loop2 {
+        segs: vec![
+            Seg2::Line { a: v(0.0, 0.0), b: v(20.0, 0.0) },
+            Seg2::Arc { center: v(20.0, 5.0), radius: 5.0, start: -0.5 * PI, sweep: PI },
+            Seg2::Line { a: v(20.0, 10.0), b: v(0.0, 10.0) },
+            Seg2::Line { a: v(0.0, 10.0), b: v(0.0, 0.0) },
+        ],
+    };
+    let part = [Region2 { outer: rounded, holes: vec![Loop2::circle(v(6.0, 5.0), 2.0).reversed()] }];
+    let (low, high) = (0.0, 25.0);
+    let turned = mirrored(&part, low, high);
+    assert_eq!(turned.len(), 1);
+    assert!(turned[0].outer.is_ccw() && !turned[0].holes[0].is_ccw());
+    // Each piece ends where the next starts, and the round end is now on the left.
+    for (a, b) in turned[0].outer.joints() {
+        assert!(a.end().dist(b.start()) < 1e-9, "{a:?} then {b:?}");
+    }
+    assert!(turned[0].outer.contains(v(1.0, 5.0)) && !turned[0].outer.contains(v(0.5, 9.5)) && turned[0].outer.contains(v(24.5, 9.5)));
+    assert_eq!(full_circle_of(&turned[0].holes[0]), Some((v(19.0, 5.0), 2.0)));
+    // Turned over twice it is the part again.
+    let back = mirrored(&turned, low, high);
+    let near = |a: &Loop2, b: &Loop2| {
+        let (p, q) = (a.polyline(0.01), b.polyline(0.01));
+        p.len() == q.len() && p.iter().all(|x| q.iter().any(|y| x.dist(*y) < 1e-9))
+    };
+    assert!(near(&back[0].outer, &part[0].outer) && near(&back[0].holes[0], &part[0].holes[0]));
+    assert!(mirrored(&[], low, high).is_empty());
+}
+
+/// The centre and radius of a loop that is one full circle.
+fn full_circle_of(lp: &Loop2) -> Option<(Vec2, f64)> {
+    crate::router::auto::full_circle(lp)
 }

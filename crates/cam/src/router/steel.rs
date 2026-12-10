@@ -25,20 +25,27 @@
 //! wall curves round the cutter, more of the edge is in the skin than along a straight wall, and
 //! the lap is fed slower by as much, so the chip stays the one planned.
 //!
+//! A part thicker than the cutter's flutes is cut half from each side ([`Flip`]): as drawn, then
+//! turned over left to right about the middle of its box and cut as its mirror image, each side
+//! [`OVERLAP`] past the middle. Two pins in two of its round openings put it back in its place:
+//! their holes are bored in the board under it beforehand ([`SteelPlan::pins`]).
+//!
 //! What cannot be cut this way is said, not tried: an opening with no hole to start in is left
 //! alone, with what to drill; a wall too narrow or too sharp to follow, and material the passes
 //! cannot clear within the limit, stop the plan.
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Loop2, Region2, Vec2, Vec3};
+use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
+use solidcraft_geom::ArcMap;
 use solidcraft_geom::prelude::*;
 
 use crate::adaptive::{AdaptiveParams, AdaptivePath, HeightMap, MAX_CELLS, MoveRole, StockModel, adaptive_in};
 use crate::engagement::{Material as Stuff, engagement};
+use crate::helical::{BoreParams, Descent, Hole, bore};
 use crate::offset::Shape;
 use crate::router::auto::{even_stepdown, full_circle, middle, opening_name, outermost};
 use crate::router::feeds::{CutKind, FeedRequest, Material, SIDE_DEPTH, SIDE_TOP_SPEED, SIDE_WIDTH, Tier, recipe};
-use crate::router::{Issue, MachineProfile};
+use crate::router::{Issue, MachineProfile, Severity};
 use crate::{
     CamError, ContourOptions, ContourParams, Cut, Entry, Feeds, Heights, Lead, Move, Operation, Result, Side, Tool, ToolKind, Toolpath, contour_with,
     invalid, offset_regions, verify,
@@ -69,6 +76,15 @@ pub const START_ROOM: f64 = 1.0;
 pub const SMALLEST_CUTTER: f64 = 2.0;
 /// The least and the most a blank may have left on its edges (mm).
 pub const ALLOWANCE: (f64, f64) = (0.5, 10.0);
+/// How far past the middle of the steel each side of a part cut from both sides goes (mm): the
+/// two sides' cuts overlap by twice this.
+pub const OVERLAP: f64 = 0.5;
+/// How deep the pins' holes are bored in the board (mm), where the cutter's flutes are that long.
+pub const PIN_DEPTH: f64 = 8.0;
+/// The thinnest pin whose hole the cutter bores in the board, in cutter diameters.
+pub const THINNEST_PIN: f64 = 1.5;
+/// How far short of the second side's cuts a pin must stop (mm).
+const PIN_ROOM: f64 = 0.5;
 /// The most regions and openings one part may have.
 const MAX_LOOPS: usize = 2000;
 /// Chord error allowed on curved boundaries (mm).
@@ -98,6 +114,19 @@ pub enum Stock {
     Block { size: [f64; 2] },
 }
 
+/// Cutting a part from both sides: half the thickness and [`OVERLAP`] from each, the part turned
+/// over left to right about the middle of its bounding box between them, on two pins that stand
+/// in the board and in two of its round openings.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Flip {
+    /// The two round openings the pins stand in, by their centres as drawn. `None`: the two the
+    /// plan cuts that are farthest apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pins: Option<[Vec2; 2]>,
+    /// The pins' diameter (mm).
+    pub pin_diameter: f64,
+}
+
 /// How a steel part is cut.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SteelCut {
@@ -119,13 +148,27 @@ pub struct SteelCut {
     /// The stock's top in work coordinates (mm).
     pub top: f64,
     pub coolant: bool,
+    /// Cut from both sides when the cutter's flutes do not reach through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flip: Option<Flip>,
 }
 
 impl SteelCut {
     /// The usual cut: 0.2 mm through, travel 5 mm above the stock, whose top is work Z 0, and
     /// no coolant (an air blast is not the controller's to switch).
     pub fn new(thickness: f64, stock: Stock) -> SteelCut {
-        SteelCut { thickness, tier: Tier::Standard, stock, drilled: None, break_through: 0.2, clearance: 5.0, retract: 0.5, top: 0.0, coolant: false }
+        SteelCut {
+            thickness,
+            tier: Tier::Standard,
+            stock,
+            drilled: None,
+            break_through: 0.2,
+            clearance: 5.0,
+            retract: 0.5,
+            top: 0.0,
+            coolant: false,
+            flip: None,
+        }
     }
 
     fn validate(&self) -> Result<()> {
@@ -158,6 +201,14 @@ impl SteelCut {
         {
             return invalid("the diameter of the holes drilled first must be above 0");
         }
+        if let Some(flip) = &self.flip {
+            if !(flip.pin_diameter > 0.0) || !(flip.pin_diameter <= 100.0) {
+                return invalid("the pins' diameter must be above 0 and at most 100 mm");
+            }
+            if flip.pins.is_some_and(|pins| pins.iter().any(|p| !p.is_finite() || p.x.abs() > 1.0e5 || p.y.abs() > 1.0e5)) {
+                return invalid("the pins' places must lie within 100 m of the work zero");
+            }
+        }
         Ok(())
     }
 }
@@ -178,6 +229,33 @@ pub struct SteelPlan {
     /// What the measurement found of each opening and of the outside: its name, and the most of
     /// the cutter's edge in the steel (degrees) in its side passes and on its finishing lap.
     pub measured: Vec<(String, f64, f64)>,
+    /// Of a part cut from both sides, the second side's two programs: the part turned over.
+    pub flipped: Option<Flipped>,
+    /// Of a part cut from both sides, the program that bores the pins' holes in the board, run
+    /// before the steel is put down, with Z zero on the board's top.
+    pub pins: Vec<Operation>,
+    /// Where the two pins stand, in work coordinates: their openings' centres, turned over.
+    pub pin_places: Option<[Vec2; 2]>,
+}
+
+/// The second side's programs of a part cut from both sides, in the same work coordinates as the
+/// first's: the part lies turned over left to right about the middle of its bounding box.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Flipped {
+    /// Its openings' cuts, run with the part on its pins and held by its edges.
+    pub holes: Vec<Operation>,
+    /// Its outside's, run with the part held through its openings or stuck down.
+    pub outside: Vec<Operation>,
+}
+
+/// `regions` turned over left to right about the middle of `low` and `high` (X): each point's X
+/// becomes `low + high - x`. Outlines and openings keep the sense they were given in.
+pub fn mirrored(regions: &[Region2], low: f64, high: f64) -> Vec<Region2> {
+    let over = |p: Vec2| Vec2::new(low + high - p.x, p.y);
+    // A mirror turns a loop the other way round: it is given back reversed, as it was.
+    let turned =
+        |lp: &Loop2| Loop2 { segs: lp.segs.iter().map(|seg: &Seg2| seg.mapped(over, ArcMap::turn(std::f64::consts::PI, true))).collect() }.reversed();
+    regions.iter().map(|r| Region2 { outer: turned(&r.outer), holes: r.holes.iter().map(turned).collect() }).collect()
 }
 
 /// A length in a message: at most three decimals.
@@ -513,8 +591,206 @@ impl Job<'_> {
     }
 }
 
-/// The two programs that cut `regions` out of steel with `tool` on `machine`.
+/// Which face of the steel a side's programs cut.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Face {
+    /// The only one: the cuts go through.
+    Whole,
+    /// The first of two: the part as drawn, cut half deep.
+    First,
+    /// The second: the part turned over on its pins.
+    Second,
+}
+
+/// What looks at a side's openings before anything is cut, and may stop the plan with why.
+type Pick<'a> = &'a mut dyn FnMut(&[Opening]) -> std::result::Result<(), String>;
+
+/// The programs that cut `regions` out of steel with `tool` on `machine`: the openings' and the
+/// outside's, and of a part cut from both sides ([`SteelCut::flip`]) the second side's two and
+/// the pins'.
 pub fn plan_steel(regions: &[Region2], tool: &Tool, cut: &SteelCut, machine: &MachineProfile) -> Result<SteelPlan> {
+    cut.validate()?;
+    let through = cut.thickness + cut.break_through;
+    let Some(flip) = cut.flip else { return plan_side(regions, tool, cut, machine, through, Face::Whole, None) };
+    let failed = |plan: &SteelPlan| plan.issues.iter().any(|i| i.severity == Severity::Error);
+    let stopped = |why: String| SteelPlan { issues: vec![Issue::error(None, why)], ..SteelPlan::default() };
+    if through <= tool.flute_length {
+        let mut plan = plan_side(regions, tool, cut, machine, through, Face::Whole, None)?;
+        if !failed(&plan) {
+            plan.issues.push(Issue::warning(
+                None,
+                format!(
+                    "the cutter's {} mm of flute reaches through, so the part is cut from one side: it is not turned over, and no pins are needed",
+                    mm(tool.flute_length)
+                ),
+            ));
+        }
+        return Ok(plan);
+    }
+    let (d, pin) = (tool.diameter, flip.pin_diameter);
+    if pin < THINNEST_PIN * d {
+        return Ok(stopped(format!(
+            "the {} mm cutter bores a pin's hole in the board no smaller than Ø{} mm: use thicker pins",
+            mm(d),
+            mm(THINNEST_PIN * d)
+        )));
+    }
+
+    // The first side, as drawn. Its openings say where the pins can stand.
+    let depth = 0.5 * cut.thickness + OVERLAP;
+    let place = |c: Vec2| format!("X {} Y {}", mm(c.x), mm(c.y));
+    let mut chosen: Option<[(Vec2, f64); 2]> = None;
+    let mut pick = |openings: &[Opening]| -> std::result::Result<(), String> {
+        // The round openings, and whether the plan cuts each.
+        let round: Vec<(Vec2, f64, bool)> =
+            openings.iter().filter_map(|o| full_circle(&o.region.outer).map(|(c, radius)| (c, radius, o.start != Start::Not))).collect();
+        let pair = match flip.pins {
+            Some(asked) => {
+                let mut found = Vec::with_capacity(2);
+                for at in asked {
+                    let Some(&(c, radius, opened)) = round.iter().find(|(c, ..)| c.dist(at) <= 0.01) else {
+                        return Err(format!("there is no round opening at {} for a pin: pins stand in two of the part's round openings", place(at)));
+                    };
+                    if !opened {
+                        return Err(format!("the opening at {} is not cut by this plan, so no pin can stand in it", place(c)));
+                    }
+                    found.push((c, radius));
+                }
+                match found.as_slice() {
+                    [a, b] if a.0.dist(b.0) > 0.01 => [*a, *b],
+                    _ => return Err("the pins need two different round openings".into()),
+                }
+            }
+            None => {
+                let opened: Vec<(Vec2, f64)> = round.iter().filter(|o| o.2).map(|&(c, radius, _)| (c, radius)).collect();
+                let mut best: Option<(f64, [(Vec2, f64); 2])> = None;
+                for (i, a) in opened.iter().enumerate() {
+                    for b in opened.iter().skip(i + 1) {
+                        let apart = a.0.dist(b.0);
+                        if best.is_none_or(|(most, _)| apart > most) {
+                            best = Some((apart, [*a, *b]));
+                        }
+                    }
+                }
+                match best {
+                    Some((_, pair)) => pair,
+                    None => {
+                        return Err(format!(
+                            "a part is turned over on pins in two round openings that this plan cuts, and it has {}: it cannot be cut from both sides",
+                            opened.len()
+                        ));
+                    }
+                }
+            }
+        };
+        for (c, radius) in pair {
+            if pin > 2.0 * radius + 1e-9 {
+                return Err(format!("a Ø{} mm pin does not go in the Ø{} mm opening at {}: use thinner pins", mm(pin), mm(2.0 * radius), place(c)));
+            }
+        }
+        chosen = Some(pair);
+        Ok(())
+    };
+    let mut plan = plan_side(regions, tool, cut, machine, depth, Face::First, Some(&mut pick))?;
+    if failed(&plan) {
+        return Ok(plan);
+    }
+    let (Some(pins), Some([lo, hi])) = (chosen, plan.stock_box) else { return Ok(stopped("the pins' places could not be chosen".into())) };
+
+    // The second side: the part turned over left to right, the stock with it.
+    let over = |p: Vec2| Vec2::new(lo.x + hi.x - p.x, p.y);
+    let second = plan_side(&mirrored(regions, lo.x, hi.x), tool, cut, machine, depth, Face::Second, None)?;
+    if let Some(stop) = second.issues.iter().find(|i| i.severity == Severity::Error) {
+        let at = stop.at.as_ref().map(|at| format!("{at}, turned over"));
+        let mut halted = stopped(stop.message.clone());
+        halted.issues.iter_mut().for_each(|i| i.at.clone_from(&at));
+        return Ok(halted);
+    }
+    let turned = |ops: Vec<Operation>| ops.into_iter().map(|o| Operation { name: format!("{}, flipped", o.name), ..o }).collect::<Vec<_>>();
+    plan.flipped = Some(Flipped { holes: turned(second.holes), outside: turned(second.outside) });
+    plan.measured.extend(second.measured.into_iter().map(|(name, passes, lap)| (format!("{name}, flipped"), passes, lap)));
+    for issue in second.issues {
+        if !plan.issues.contains(&issue) {
+            plan.issues.push(issue);
+        }
+    }
+
+    // The pins' holes in the board, where the openings come to lie turned over.
+    let places = [over(pins[0].0), over(pins[1].0)];
+    let deep = PIN_DEPTH.min(tool.flute_length);
+    let wood = recipe(&FeedRequest::new(Material::Hardwood, d, tool.flutes, CutKind::Bore), machine)?;
+    let heights = Heights { clearance: cut.clearance, retract: cut.retract, top: 0.0, bottom: -deep };
+    let params = BoreParams {
+        heights,
+        feeds: Feeds { cut: wood.feed, plunge: wood.ramp_feed },
+        descent: Descent::Ramp { angle: 3.0f64.to_radians(), max_pitch: wood.depth.min(tool.flute_length) },
+        climb: true,
+        stepover: wood.width.min(d),
+        stock_to_leave: 0.1,
+        finish_passes: 1,
+    };
+    for (n, at) in places.iter().enumerate() {
+        let name = format!("Pin hole {}", n + 1);
+        let bored = match bore(&[Hole { center: *at, diameter: pin }], tool, &params) {
+            Ok(bored) => bored,
+            Err(CamError::Stopped) => return Err(CamError::Stopped),
+            Err(e) => return Ok(stopped(format!("the pins' holes cannot be bored in the board: {e}"))),
+        };
+        verify(&bored.path, &heights)?;
+        plan.issues.extend(bored.warnings.into_iter().map(|w| Issue::warning(Some(name.clone()), w)));
+        plan.pins.push(Operation { name, tool: tool.clone(), spindle_rpm: wood.rpm, coolant: false, path: bored.path });
+    }
+    plan.pin_places = Some(places);
+
+    // What no path can say of the two sides and the pins.
+    plan.issues.push(Issue::warning(
+        None,
+        format!(
+            "the steel is thicker than the cutter's {} mm of flute, so each side is cut {} mm deep: the part as drawn, then turned over left to right about X {} onto its pins and cut as its mirror image; a faint line is left round the walls where the two sides' cuts meet",
+            mm(tool.flute_length),
+            mm(depth),
+            mm(0.5 * (lo.x + hi.x))
+        ),
+    ));
+    plan.issues.push(Issue::warning(
+        None,
+        format!(
+            "run the pins' program first, before the steel is put down, with Z zero on the board's top: it bores Ø{} mm holes {} mm deep at {} and {}, at feeds for hardwood; every other program's Z zero is the steel's top. The pins may stand at most {} mm above the board, or the second side's cuts reach them",
+            mm(pin),
+            mm(deep),
+            place(places[0]),
+            place(places[1]),
+            mm((0.5 * cut.thickness - OVERLAP - PIN_ROOM).max(0.0))
+        ),
+    ));
+    for (c, radius) in pins {
+        let play = 2.0 * radius - pin;
+        if play > 0.02 {
+            plan.issues.push(Issue::warning(
+                None,
+                format!(
+                    "a Ø{} mm pin in the Ø{} mm opening drawn at {} has {} mm of play: turned over, the part can lie that far out of place. Pins the size of their openings put it back where it was",
+                    mm(pin),
+                    mm(2.0 * radius),
+                    place(c),
+                    mm(play)
+                ),
+            ));
+        }
+    }
+    Ok(plan)
+}
+
+/// One side's two programs: `regions` cut `depth` deep from the steel's top.
+fn plan_side(
+    regions: &[Region2],
+    tool: &Tool,
+    cut: &SteelCut,
+    machine: &MachineProfile,
+    depth: f64,
+    face: Face,
+    pick: Option<Pick>,
+) -> Result<SteelPlan> {
     cut.validate()?;
     machine.validate()?;
     tool.validate()?;
@@ -563,13 +839,25 @@ pub fn plan_steel(regions: &[Region2], tool: &Tool, cut: &SteelCut, machine: &Ma
     if d < SMALLEST_CUTTER {
         return stop(plan, None, format!("a {} mm cutter is too slight for steel: use one of at least {} mm", mm(d), mm(SMALLEST_CUTTER)));
     }
-    let total = cut.thickness + cut.break_through;
+    let total = depth;
     if total > tool.flute_length {
-        return stop(
-            plan,
-            None,
-            format!("the cut is {} mm deep and the cutter has {} mm of flute: use a cutter with longer flutes", mm(total), mm(tool.flute_length)),
-        );
+        let why = match face {
+            Face::Whole if 0.5 * cut.thickness + OVERLAP <= tool.flute_length => format!(
+                "the cut is {} mm deep and the cutter has {} mm of flute: use a cutter with longer flutes, or cut the part from both sides, turned over on pins in two of its round openings",
+                mm(total),
+                mm(tool.flute_length)
+            ),
+            Face::Whole => {
+                format!("the cut is {} mm deep and the cutter has {} mm of flute: use a cutter with longer flutes", mm(total), mm(tool.flute_length))
+            }
+            Face::First | Face::Second => format!(
+                "each side is cut {} mm deep (half the steel and {} mm) and the cutter has {} mm of flute: use a cutter with longer flutes",
+                mm(total),
+                mm(OVERLAP),
+                mm(tool.flute_length)
+            ),
+        };
+        return stop(plan, None, why);
     }
 
     // Feeds: side passes a level deep, and the lap that takes the skin off the walls.
@@ -668,6 +956,11 @@ pub fn plan_steel(regions: &[Region2], tool: &Tool, cut: &SteelCut, machine: &Ma
             };
             openings.push(Opening { name, region, start, room });
         }
+    }
+    if let Some(pick) = pick
+        && let Err(why) = pick(&openings)
+    {
+        return stop(plan, None, why);
     }
 
     // The stock, a margin larger than said, and where it is to lie.
@@ -807,10 +1100,22 @@ pub fn plan_steel(regions: &[Region2], tool: &Tool, cut: &SteelCut, machine: &Ma
             "a plasma-cut edge is harder than the steel under it and wears the cutter: grind the dross off the blank before it is cut",
         ));
     }
-    let held = if plan.holes.is_empty() {
-        "nothing holds the part while its outside is cut: stick it down, or hold it through holes drilled to size beforehand, with nothing where the cutter goes round it"
-    } else {
-        "the openings are cut with the steel held by its edges; before the outside is cut, hold the part through its openings (or stick it down) and take the first hold off, with nothing where the cutter goes round it"
+    let held = match face {
+        Face::Whole if plan.holes.is_empty() => {
+            "nothing holds the part while its outside is cut: stick it down, or hold it through holes drilled to size beforehand, with nothing where the cutter goes round it".to_string()
+        }
+        Face::Whole => {
+            "the openings are cut with the steel held by its edges; before the outside is cut, hold the part through its openings (or stick it down) and take the first hold off, with nothing where the cutter goes round it".to_string()
+        }
+        // Half deep, nothing goes through the openings yet, and the steel's lower edge is left whole.
+        Face::First => format!(
+            "the first side is cut {} mm deep, and nothing can be bolted through its openings yet: hold the steel by the lowest {} mm of its edges (a vise, or low clamps) or stick it down, with nothing standing higher where the cutter goes round it",
+            mm(depth),
+            mm((cut.thickness - depth).max(0.0))
+        ),
+        Face::Second => {
+            "turned over on its pins, the part's openings are cut with it held by its edges; before its outside is cut, hold it through openings the pins are not in (or stick it down) and take the first hold off, with nothing where the cutter goes round it".to_string()
+        }
     };
     plan.issues.push(Issue::warning(None, held));
     Ok(plan)
