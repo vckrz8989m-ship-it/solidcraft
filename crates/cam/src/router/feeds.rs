@@ -16,6 +16,13 @@
 //! (the plastics makers' machining guides, the router-bit makers' charts for single-flute and
 //! burr-style cutters, a carbide maker's general chart); for the laminates the chip is the feed
 //! per turn of a burr-style cutter entered as one flute. The other materials are estimates.
+//!
+//! Mild steel is apart ([`Material::side_cuts_only`]): this is a spindle that cannot turn slowly,
+//! and steel at its speeds takes a small coated cutter in narrow side passes and nothing else. Its
+//! recipes are an adaptive one, [`SIDE_WIDTH`] of the cutter wide, and a finishing one; a slot, a
+//! pocket or a bore in steel is refused. In so narrow a cut the chip is thinned by more than the
+//! factor of two the other materials' feeds stop at, and steel that is rubbed instead of cut dulls
+//! the cutter: its feed follows the whole thinning, so the chip stays the one planned.
 //! Every recipe is a place to start a test cut from, not a promise.
 
 use std::f64::consts::PI;
@@ -52,7 +59,16 @@ pub enum Material {
     CarbonFibre,
     /// Copper 110 and oxygen-free copper.
     Copper,
+    /// Mild steel: 1018, A36. Narrow side cuts only ([`Material::side_cuts_only`]).
+    Steel,
 }
+
+/// The width of a side pass in a material that takes side passes only
+/// ([`Material::side_cuts_only`]), as a share of the cutter's diameter: about the narrowest at
+/// which the chip is thinned no more than twice.
+pub const SIDE_WIDTH: f64 = 0.07;
+/// The depth of such a pass as a share of the diameter: careful, standard, bold.
+pub const SIDE_DEPTH: [f64; 3] = [0.5, 1.0, 1.0];
 
 /// Chip thickness (mm) of a single-flute cutter up to a diameter: careful, standard, bold.
 type Band = (f64, [f64; 3]);
@@ -203,6 +219,21 @@ impl Material {
                 thinnest_chip: 0.012,
                 ramp: 0.5,
             },
+            // An AlTiN or TiAlN coated carbide cutter. The speed is where the spindle's slowest turn
+            // puts a 3 mm cutter; the chips are the makers' for small carbide in low-carbon steel.
+            Material::Steel => Data {
+                surface_speed: 110.0,
+                cutting_force: 1800.0,
+                bands: &[
+                    (3.5, [0.010, 0.012, 0.015]),
+                    (5.0, [0.010, 0.015, 0.018]),
+                    (7.0, [0.012, 0.018, 0.022]),
+                    (f64::INFINITY, [0.015, 0.022, 0.028]),
+                ],
+                per_flute: [1.0, 1.0, 1.0],
+                thinnest_chip: 0.010,
+                ramp: 0.3,
+            },
         }
     }
 
@@ -218,13 +249,22 @@ impl Material {
                 Some("carbon fibre: a burr-style cutter entered as 1 flute; its dust conducts electricity, keep it out of the electronics")
             }
             Material::Copper => Some("copper grabs the cutter: a sharp polished cutter, lubricant and light cuts"),
+            Material::Steel => Some(
+                "steel: an AlTiN or TiAlN coated carbide cutter, a strong air blast or a steady mist and never drips; the chips are hot, sharp and magnetic, so cover the screws and rails",
+            ),
             _ => None,
         }
     }
 
     /// Whether the chip thicknesses come from published chip loads, not from an estimate.
     pub fn is_sourced(self) -> bool {
-        matches!(self, Material::Aluminum | Material::Acetal | Material::Fiberglass | Material::CarbonFibre | Material::Copper)
+        matches!(self, Material::Aluminum | Material::Acetal | Material::Fiberglass | Material::CarbonFibre | Material::Copper | Material::Steel)
+    }
+
+    /// Whether the material takes narrow side passes only on this kind of spindle: no slot, no
+    /// pocket of wide passes, no bore. Steel, whose cutters want a slower turn than the spindle has.
+    pub fn side_cuts_only(self) -> bool {
+        self == Material::Steel
     }
 }
 
@@ -405,8 +445,18 @@ fn to_ten(x: f64) -> f64 {
 pub fn recipe(request: &FeedRequest, machine: &MachineProfile) -> Result<Recipe> {
     request.validate()?;
     machine.validate()?;
+    let side_only = request.material.side_cuts_only();
+    if side_only && matches!(request.kind, CutKind::Slot | CutKind::Pocket | CutKind::Bore) {
+        return invalid(
+            "steel is cut in narrow side passes only on this spindle: ask for an adaptive or a finishing recipe, not a slot, a pocket or a bore",
+        );
+    }
     let data = request.material.data();
-    let engagement = request.kind.engagement();
+    let mut engagement = request.kind.engagement();
+    if side_only && request.kind == CutKind::Adaptive {
+        engagement.width = Some([SIDE_WIDTH; 3]);
+        engagement.depth = Some(SIDE_DEPTH);
+    }
     let tier = request.tier.index();
     let d = request.diameter;
     let spindle = &machine.spindle;
@@ -456,7 +506,8 @@ pub fn recipe(request: &FeedRequest, machine: &MachineProfile) -> Result<Recipe>
     let band = data.bands.iter().find(|(up_to, _)| d <= *up_to).or(data.bands.last()).map_or([0.05; 3], |(_, chips)| *chips);
     let mut chip = (pick(band) * engagement.chip * per_flute * depth_share(d, depth)).max(data.thinnest_chip);
     let thinning = chip_thinning(d, width);
-    let used = thinning.min(2.0);
+    // Steel's feed follows the whole thinning: a chip thinner than planned rubs, and rubbing dulls the cutter.
+    let used = if side_only { thinning } else { thinning.min(2.0) };
     let mut feed_per_tooth = chip * used;
     let mut feed = rpm * flutes * feed_per_tooth;
     if feed > machine.max_feed {

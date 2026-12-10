@@ -1109,3 +1109,234 @@ fn one_cutter_can_do_a_whole_solid_and_what_cannot_be_cut_is_said() {
     let nothing = plan_solid(&flat, &rough, None, &cut, &m).unwrap();
     assert!(nothing.operations.is_empty() && nothing.issues[0].severity == Severity::Error, "{:?}", nothing.issues);
 }
+
+/// Loops as offsetting gives them (what is left on their left) as regions: each clockwise loop
+/// a hole of the counter-clockwise loop round it.
+fn regions_of(loops: Vec<Loop2>) -> Vec<Region2> {
+    let (outers, holes): (Vec<Loop2>, Vec<Loop2>) = loops.into_iter().partition(|l| l.is_ccw());
+    let mut out: Vec<Region2> = outers.into_iter().map(|outer| Region2 { outer, holes: vec![] }).collect();
+    for hole in holes {
+        let p = hole.segs.first().map(|s| s.start()).unwrap();
+        if let Some(region) = out.iter_mut().find(|r| r.outer.contains(p)) {
+            region.holes.push(hole);
+        }
+    }
+    out
+}
+
+/// A stock as a height map over `lo` to `hi`: `top` inside `stock`, `below` outside it.
+fn stock_map(stock: &[Region2], lo: Vec2, hi: Vec2, cell: f64, top: f64, below: f64) -> crate::adaptive::HeightMap {
+    let rings: Vec<_> = stock.iter().map(|s| (s.outer.polyline(1e-3), s.holes.iter().map(|h| h.polyline(1e-3)).collect::<Vec<_>>())).collect();
+    let nx = ((hi.x - lo.x) / cell).ceil() as usize + 1;
+    let ny = ((hi.y - lo.y) / cell).ceil() as usize + 1;
+    let mut heights = Vec::with_capacity(nx * ny);
+    for j in 0..ny {
+        for i in 0..nx {
+            let p = v(lo.x + (i as f64 + 0.5) * cell, lo.y + (j as f64 + 0.5) * cell);
+            let inside = rings.iter().any(|(outer, holes)| outer.contains(p) && !holes.iter().any(|h| h.contains(p)));
+            heights.push(if inside { top } else { below });
+        }
+    }
+    crate::adaptive::HeightMap { x0: lo.x, y0: lo.y, dx: cell, dy: cell, nx, ny, heights }
+}
+
+/// What the steel planner is to be built on, tried at steel's loads on the demo plate (60 x 40,
+/// a 10 mm hole, 6 mm thick, a 3 mm four-flute cutter): how the upstream clearing and a
+/// finishing lap behave for a plasma blank and for a block. It prints; it checks nothing.
+#[test]
+#[ignore = "a trial: prints what the clearing does at steel's loads (--include-ignored --nocapture)"]
+fn steel_trial_prints_what_the_clearing_does() {
+    use crate::adaptive::{AdaptiveParams, MoveRole, StockModel, adaptive_in};
+    use crate::engagement::{Material as Stuff, engagement};
+    let deg = PI / 180.0;
+    let (d, thickness, margin, skin) = (3.0_f64, 6.0_f64, 1.0_f64, 0.1_f64);
+    let r = 0.5 * d;
+    let mut tool = Tool::new(1, ToolKind::FlatEndmill, d, 9.0);
+    tool.flutes = 4;
+    let part = plate_with(&[(30.0, 20.0, 5.0)]);
+    let outline = Region2 { outer: part[0].outer.clone(), holes: vec![] };
+    let opening = Region2 { outer: part[0].holes[0].ccw(), holes: vec![] };
+    let heights = Heights { clearance: 5.0, retract: 0.5, top: 0.0, bottom: -(thickness + 0.2) };
+    let cut = Cut { heights, feeds: Feeds { cut: 1130.0, plunge: 340.0 }, stepdown: d };
+    // Each stock 1 mm larger than said: a blank with 2 mm left on every edge, and an 80 x 60
+    // block with a 6 mm hole drilled at the opening's centre.
+    let blank = regions_of(offset_regions(&part, -(2.0 + margin), 0.005).unwrap());
+    eprintln!("TRIAL blank regions {}, holes {}", blank.len(), blank.iter().map(|b| b.holes.len()).sum::<usize>());
+    let (a, b) = (-10.0 - margin, 70.0 + margin);
+    let block = vec![Region2 {
+        outer: Loop2::polygon(&[v(a, a), v(b, a), v(b, b - 20.0), v(a, b - 20.0)]),
+        holes: vec![Loop2::circle(v(30.0, 20.0), 3.0 - margin).reversed()],
+    }];
+    let frame = Loop2::polygon(&[v(-20.0, -20.0), v(80.0, -20.0), v(80.0, 60.0), v(-20.0, 60.0)]);
+    let outside = [Region2 { outer: frame, holes: vec![outline.outer.reversed()] }];
+    let never = |_: Vec2, _: Vec2, _: f64| false;
+    for (name, stock) in [("blank", blank), ("block", block)] {
+        let t = std::time::Instant::now();
+        let map = stock_map(&stock, v(-22.0, -22.0), v(82.0, 62.0), r / 16.0, 0.0, heights.bottom - 10.0);
+        eprintln!("TRIAL {name}: map {} x {} cells in {:.1} s", map.nx, map.ny, t.elapsed().as_secs_f64());
+        let model = StockModel { heights: Some(map), rest_tolerance: 0.02, ..Default::default() };
+        let stuff = Stuff { regions: stock.clone(), top: 0.0, within: None };
+        for limit in [36.0, 40.0] {
+            let load = 0.07 * d;
+            let opt = (1.0 - load / r).acos();
+            let p = AdaptiveParams {
+                optimal_load: load,
+                min_engagement: opt / 3.0,
+                max_engagement: limit * deg,
+                stock_to_leave: skin,
+                tolerance: 0.005,
+                helix_diameter: 0.5 * d,
+                ramp_angle: 3.0 * deg,
+                climb: true,
+            };
+            for (what, regions, side) in [("opening", std::slice::from_ref(&opening), Side::Inside), ("outside", &outside[..], Side::Outside)] {
+                let t = std::time::Instant::now();
+                let cleared = match adaptive_in(regions, &tool, &p, &cut, &model) {
+                    Ok(cleared) => cleared,
+                    Err(e) => {
+                        eprintln!("TRIAL {name} {what} limit {limit}: refused after {:.1} s: {e}", t.elapsed().as_secs_f64());
+                        continue;
+                    }
+                };
+                let s = cleared.path.stats();
+                eprintln!(
+                    "TRIAL {name} {what} limit {limit}: planned in {:.1} s; cut {:.0} mm in {:.1} min, rapid {:.0} mm, {} moves, {} levels, {} helices, {} lifts, left {:.3} mm2, corners {:.3} mm2",
+                    t.elapsed().as_secs_f64(),
+                    s.cut_length,
+                    s.cut_minutes,
+                    s.rapid_length,
+                    cleared.path.moves.len(),
+                    cleared.levels,
+                    cleared.helices,
+                    cleared.lifts,
+                    cleared.left_area,
+                    cleared.corner_area
+                );
+                for w in &cleared.warnings {
+                    eprintln!("TRIAL   warning: {w}");
+                }
+                let t = std::time::Instant::now();
+                match engagement(&cleared.path, Some(&cleared.roles), r, &stuff, 0.1) {
+                    Ok(e) => eprintln!(
+                        "TRIAL   clearing measured in {:.1} s: max {:.1} deg, entries {:.1} deg, mean {:.1} deg, slot share {:.5}, worst at {:?}",
+                        t.elapsed().as_secs_f64(),
+                        e.max_deg,
+                        e.max_entry_deg,
+                        e.mean_deg,
+                        e.full_slot_share,
+                        e.worst_at
+                    ),
+                    Err(e) => eprintln!("TRIAL   clearing not measured: {e}"),
+                }
+                // The finishing lap: the wall itself, a lap a level, entered on an arc from cleared space.
+                let target = if side == Side::Inside { std::slice::from_ref(&opening) } else { std::slice::from_ref(&outline) };
+                let wall = ContourParams { side, climb: true, stock_to_leave: 0.0, tolerance: 0.005, ramp_angle: 0.0 };
+                let opts = ContourOptions {
+                    lead: Some(Lead { radius: 0.5 * r, sweep: 90.0 * deg, line: 0.0 }),
+                    entry: Some(Entry::Plunge),
+                    ..ContourOptions::default()
+                };
+                let fine = Cut { heights, feeds: Feeds { cut: 1340.0, plunge: 340.0 }, stepdown: d };
+                let lap = match contour_with(target, &tool, &wall, &opts, &fine, &never) {
+                    Ok(lap) => lap,
+                    Err(e) => {
+                        eprintln!("TRIAL   finishing lap refused: {e}");
+                        continue;
+                    }
+                };
+                let ls = lap.stats();
+                eprintln!("TRIAL   finishing lap: cut {:.0} mm in {:.1} min, {} moves", ls.cut_length, ls.cut_minutes, lap.moves.len());
+                let mut both = cleared.path.clone();
+                let first = both.moves.len();
+                both.moves.extend(lap.moves.iter().copied());
+                let mut roles = cleared.roles.clone();
+                roles.extend(lap.moves.iter().map(|_| MoveRole::Cut));
+                match engagement(&both, Some(&roles), r, &stuff, 0.1) {
+                    Ok(e) => eprintln!(
+                        "TRIAL   clearing and lap: max {:.1} deg, mean {:.1} deg, worst at {:?} in {} (move {:?}, the lap starts at {first})",
+                        e.max_deg,
+                        e.mean_deg,
+                        e.worst_at,
+                        if e.worst_move.is_some_and(|m| m >= first) { "the lap" } else { "the clearing" },
+                        e.worst_move
+                    ),
+                    Err(e) => eprintln!("TRIAL   clearing and lap not measured: {e}"),
+                }
+                // The lap alone against a perfect skin: what it would meet were the clearing exact.
+                let grown = regions_of(offset_regions(&part, -skin, 0.005).unwrap());
+                match engagement(&lap, None, r, &Stuff { regions: grown, top: 0.0, within: None }, 0.1) {
+                    Ok(e) => eprintln!(
+                        "TRIAL   lap alone on a perfect {skin} mm skin: max {:.1} deg, mean {:.1} deg, worst at {:?}",
+                        e.max_deg, e.mean_deg, e.worst_at
+                    ),
+                    Err(e) => eprintln!("TRIAL   lap alone not measured: {e}"),
+                }
+            }
+        }
+    }
+}
+
+/// A coated four-flute cutter for steel, with three diameters of flute.
+fn steel_cutter(diameter: f64) -> Tool {
+    let mut tool = Tool::new(1, ToolKind::FlatEndmill, diameter, 3.0 * diameter);
+    tool.flutes = 4;
+    tool
+}
+
+#[test]
+fn steel_is_fed_for_narrow_side_passes_and_refused_every_other_cut() {
+    let m = machine();
+    let steel = |d: f64, flutes: u32, kind: CutKind| FeedRequest::new(Material::Steel, d, flutes, kind);
+    assert!(Material::Steel.side_cuts_only() && !Material::Aluminum.side_cuts_only() && !Material::Copper.side_cuts_only());
+    assert_eq!(serde_json::from_str::<Material>("\"steel\"").unwrap(), Material::Steel);
+    // A 3 mm four-flute cutter, the usual tier: 7% of the cutter wide and a diameter deep at the
+    // spindle's slowest speed, a 0.012 mm chip.
+    let r = recipe(&steel(3.0, 4, CutKind::Adaptive), &m).unwrap();
+    assert_eq!((r.rpm, r.feed, r.ramp_feed), (12000.0, 1130.0, 340.0));
+    close(r.width, 0.21, 1e-9);
+    close(r.depth, 3.0, 1e-9);
+    close(r.chip_thickness, 0.012, 1e-9);
+    close(r.surface_speed, 113.1, 0.05);
+    assert!(r.cut_power < 0.1 && r.force < 50.0 && r.sourced, "{r:?}");
+    // A first cut is half as deep with the thinnest chip that still cuts; a bold one has a thicker chip.
+    let tiered = |tier: Tier| {
+        let mut ask = steel(3.0, 4, CutKind::Adaptive);
+        ask.tier = tier;
+        recipe(&ask, &m).unwrap()
+    };
+    assert_eq!((tiered(Tier::Careful).feed, tiered(Tier::Bold).feed), (940.0, 1410.0));
+    close(tiered(Tier::Careful).depth, 1.5, 1e-9);
+    close(tiered(Tier::Careful).width, 0.21, 1e-9);
+    close(tiered(Tier::Bold).depth, 3.0, 1e-9);
+    // Every flute takes a whole chip: half the flutes, half the feed. A 4 mm cutter's chip is 0.015 mm.
+    assert_eq!(recipe(&steel(3.0, 2, CutKind::Adaptive), &m).unwrap().feed, 560.0);
+    assert_eq!(recipe(&steel(4.0, 4, CutKind::Adaptive), &m).unwrap().feed, 1410.0);
+    // A finishing pass 0.1 mm wide: the feed follows the whole thinning of so narrow a cut (2.79),
+    // so the chip is still the thinnest that cuts. Aluminium's feed stops at twice the chip.
+    let mut fine = steel(3.0, 4, CutKind::Finish);
+    (fine.width, fine.depth) = (Some(0.1), Some(3.0));
+    let f = recipe(&fine, &m).unwrap();
+    assert_eq!(f.feed, 1340.0);
+    close(f.chip_thickness, 0.010, 1e-9);
+    close(f.feed_per_tooth, 0.010 * chip_thinning(3.0, 0.1), 1e-9);
+    let mut same = ask(3.0, 4, CutKind::Finish);
+    same.width = Some(0.1);
+    let a = recipe(&same, &m).unwrap();
+    close(a.feed_per_tooth, 2.0 * a.chip_thickness, 1e-9);
+    // A slot, a pocket and a bore in steel are refused, with why.
+    for kind in [CutKind::Slot, CutKind::Pocket, CutKind::Bore] {
+        let e = recipe(&steel(3.0, 4, kind), &m).unwrap_err().to_string();
+        assert!(e.contains("side passes"), "{kind:?}: {e}");
+    }
+    assert!(r.warnings.iter().any(|w| w.contains("air blast") && w.contains("drips")), "{:?}", r.warnings);
+    // The planners that slot do not plan steel: one error that says so, and nothing to cut.
+    let refused = |plan: Planned| {
+        assert!(plan.operations.is_empty(), "{:?}", plan.operations.iter().map(|o| &o.name).collect::<Vec<_>>());
+        assert_eq!(plan.issues.len(), 1, "{:?}", plan.issues);
+        assert!(plan.issues[0].severity == Severity::Error && plan.issues[0].message.contains("side passes"), "{:?}", plan.issues);
+    };
+    refused(plan_part(&plate_with(&[(30.0, 20.0, 5.0)]), &steel_cutter(3.0), &PartCut::new(Material::Steel, 6.0), &m).unwrap());
+    let mut rough = steel_cutter(6.0);
+    rough.flute_length = 22.0;
+    refused(plan_solid(&bossed_base(), &rough, None, &SolidCut::new(Material::Steel), &m).unwrap());
+}

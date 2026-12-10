@@ -54,6 +54,10 @@ pub const HOLE_TOLERANCE: f64 = 0.01;
 /// Largest coordinate of a thread's hole (mm).
 const MAX_COORD: f64 = 1.0e6;
 
+/// Why a planner that slots does not plan steel.
+pub(crate) const NO_SLOTS: &str =
+    "steel is cut in narrow side passes only, not in the slots and pockets this plan is made of: cut it as a steel part, from a blank or a block";
+
 /// What keeps the part in place while its outside is cut through.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -359,6 +363,9 @@ pub fn plan_part_threaded(
     tool.validate()?;
     if regions.is_empty() {
         return invalid("a part needs at least one closed outline");
+    }
+    if cut.material.side_cuts_only() {
+        return Ok(Planned { operations: Vec::new(), issues: vec![Issue::error(None, NO_SLOTS)] });
     }
     let loops = |rs: &[Region2]| rs.iter().map(|r| 1 + r.holes.len()).sum::<usize>();
     if loops(regions) + pockets.iter().map(|p| loops(&p.regions)).sum::<usize>() > MAX_LOOPS {

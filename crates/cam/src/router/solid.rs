@@ -146,6 +146,10 @@ pub fn plan_solid(surface: &Surface, rough: &Tool, finish: Option<&Tool>, cut: &
     let top = hi.z + cut.stock_top;
     let height = hi.z - lo.z;
     let mut plan = Planned::default();
+    if cut.material.side_cuts_only() {
+        plan.issues.push(Issue::error(None, crate::router::auto::NO_SLOTS));
+        return Ok(plan);
+    }
     if cut.skin >= height {
         plan.issues.push(Issue::error(
             None,
