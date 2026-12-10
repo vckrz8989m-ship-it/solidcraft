@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::SolveApp;
 use crate::dialogs::{Kind, combo, field, form_row};
-use crate::dialogs_cut_out::{FLUTES, MATERIALS, Memory, Run, TIERS, draw, number, runs};
+use crate::dialogs_cut_out::{FLUTES, Memory, Run, TIERS, carved_materials, draw, number, runs};
 use crate::selection::SelInput;
 
 /// What makes the finishing passes, as `cam.carve` names it (`None`: the roughing cutter), and
@@ -20,7 +20,7 @@ const FINISHERS: [(Option<&str>, &str); 3] = [(Some("ball"), "Ball end mill"), (
 pub struct Carve {
     /// The body carved, by name (empty while the design has none).
     pub body: String,
-    /// Index into [`MATERIALS`].
+    /// Index into [`carved_materials`].
     pub material: usize,
     pub diameter: String,
     /// Index into [`FLUTES`].
@@ -74,7 +74,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     };
     // The plate programs' memory gives the material, how hard to cut and the cutter last used.
     let memory = Memory::read(&app.preferences.cut_out_memory);
-    k.material = MATERIALS.iter().position(|m| m.0 == memory.material).unwrap_or(k.material);
+    k.material = carved_materials().iter().position(|m| m.0 == memory.material).unwrap_or(k.material);
     k.tier = TIERS.iter().position(|t| t.0 == memory.tier).unwrap_or(k.tier);
     if let Some(first) = memory.cutters.first() {
         (k.diameter, k.flutes, k.flute_length) =
@@ -94,7 +94,7 @@ fn params(k: &Carve) -> Result<Value, String> {
     };
     let mut asked = json!({
         "body": k.body,
-        "material": MATERIALS.get(k.material).map_or("aluminum", |m| m.0),
+        "material": carved_materials().get(k.material).map_or("aluminum", |m| m.0),
         "tool_diameter": text(&k.diameter, "Cutter diameter")?,
         "flutes": k.flutes + 1,
         "flute_length": text(&k.flute_length, "Flute length")?,
@@ -199,7 +199,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut Carve) -> bool {
         k.body = list.get(at).cloned().unwrap_or_default();
     });
     form_row(ui, "Material", |ui| {
-        let labels: Vec<&str> = MATERIALS.iter().map(|m| tr(m.1)).collect();
+        let labels: Vec<&str> = carved_materials().iter().map(|m| tr(m.1)).collect();
         combo(ui, "carve_material", &labels, &mut k.material);
     });
     form_row(ui, "Cutter diameter", |ui| enter |= field(ui, &mut k.diameter));

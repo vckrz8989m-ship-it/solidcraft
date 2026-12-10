@@ -7,6 +7,11 @@
 //! else from the last program saved in any design; the cutters used before are offered by name
 //! (`6 mm · 1F · 18 mm`: diameter, flutes, flute length), kept in the preferences ([`Memory`]).
 //!
+//! Mild steel is apart: it is cut in narrow side passes from a stock that must be told (a plasma
+//! blank with material left on every edge, or a block, either with holes drilled first), so
+//! choosing it shows the stock's rows in place of the hold-down, the pockets and the threads,
+//! and Save G-code writes two files: the openings, then the outside.
+//!
 //! The part's round holes are listed (`cam.holes`), each with a thread to choose. Once one has
 //! a thread the dialog asks for the thread mill (those used before by name, each with the fit
 //! it was last used at), and Save G-code writes two files: the cuts, then the threads.
@@ -20,7 +25,7 @@ use crate::SolveApp;
 use crate::dialogs::{Kind, combo, field, form_row};
 use crate::selection::SelInput;
 use solidcore_record::Vec3;
-use solidcraft_engine::doc::cam::CamGeometry;
+use solidcraft_engine::doc::cam::{CamGeometry, CamStockShape};
 use solidcraft_theme::Tokens;
 
 /// The materials, as `cam.cut_out` names them, and their labels.
@@ -39,7 +44,16 @@ pub(crate) const MATERIALS: &[(&str, &str)] = &[
     ("fiberglass", "G10 and FR4 fibreglass"),
     ("carbon_fibre", "Carbon fibre plate"),
     ("copper", "Copper"),
+    ("steel", "Mild steel"),
 ];
+/// The materials Carve Solid offers: every one but steel, which is cut in side passes only (it is
+/// the last of [`MATERIALS`]).
+pub(crate) fn carved_materials() -> &'static [(&'static str, &'static str)] {
+    let steel = MATERIALS.iter().position(|m| m.0 == "steel").unwrap_or(MATERIALS.len());
+    MATERIALS.get(..steel).unwrap_or(MATERIALS)
+}
+/// What a steel part is cut from, as `cam.cut_out` names it, and its label.
+const STOCKS: [(&str, &str); 2] = [("blank", "Plasma blank"), ("block", "Block")];
 /// How hard to cut, as `cam.cut_out` names it, and its label.
 pub(crate) const TIERS: [(&str, &str); 3] = [("careful", "Careful (first cut)"), ("standard", "Standard"), ("bold", "Bold (proven machine)")];
 pub(crate) const FLUTES: [&str; 4] = ["1", "2", "3", "4"];
@@ -131,6 +145,18 @@ pub struct Memory {
     /// The thread mills used, newest first.
     #[serde(default)]
     pub thread_mills: Vec<ThreadCutter>,
+    /// The stock steel was last cut from: its kind, what a blank had left on its edges, a
+    /// block's size, and the holes drilled first (empty: none).
+    #[serde(default)]
+    pub stock: String,
+    #[serde(default)]
+    pub allowance: String,
+    #[serde(default)]
+    pub block_x: String,
+    #[serde(default)]
+    pub block_y: String,
+    #[serde(default)]
+    pub drilled: String,
 }
 
 impl Memory {
@@ -198,6 +224,15 @@ pub struct CutOut {
     pub tm_flutes: usize,
     pub tm_reach: String,
     pub tm_fit: String,
+    /// What steel is cut from: index into [`STOCKS`].
+    pub stock: usize,
+    /// Left on every edge of a blank.
+    pub allowance: String,
+    /// A block's size along X and Y.
+    pub block_x: String,
+    pub block_y: String,
+    /// The diameter of the holes drilled first; empty: none.
+    pub drilled: String,
     /// The paths of the plan Check last made, drawn over the part.
     pub paths: Vec<Run>,
     /// What Check last found, a line each; the flag says the plan was refused.
@@ -221,6 +256,12 @@ impl CutOut {
         if !thread.trim().is_empty() {
             self.threads.push((key, thread.trim().to_owned()));
         }
+    }
+
+    /// Whether the material chosen is steel, which is cut from a stock told and has no hold-down,
+    /// pockets or threads.
+    pub fn steel(&self) -> bool {
+        MATERIALS.get(self.material).is_some_and(|m| m.0 == "steel")
     }
 
     /// The thread mill in the fields.
@@ -311,6 +352,11 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         tm_flutes: 2,
         tm_reach: "12 mm".into(),
         tm_fit: "0 mm".into(),
+        stock: 0,
+        allowance: "2 mm".into(),
+        block_x: "80 mm".into(),
+        block_y: "60 mm".into(),
+        drilled: String::new(),
         paths: Vec::new(),
         report: Vec::new(),
         refused: false,
@@ -326,6 +372,15 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     }
     if !memory.pocket_depth.trim().is_empty() {
         k.pocket_depth = memory.pocket_depth.clone();
+    }
+    k.stock = STOCKS.iter().position(|st| st.0 == memory.stock).unwrap_or(k.stock);
+    for (field, kept) in [(&mut k.allowance, &memory.allowance), (&mut k.block_x, &memory.block_x), (&mut k.block_y, &memory.block_y)] {
+        if !kept.trim().is_empty() && kept.len() <= 64 {
+            *field = kept.clone();
+        }
+    }
+    if memory.drilled.len() <= 64 {
+        k.drilled = memory.drilled.clone();
     }
     k.cutters = memory.cutters;
     k.thread_mills = memory.thread_mills;
@@ -345,7 +400,15 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     // The part cut out last gives the plate, the cutter and, while they are still there, its sketches.
     let cam = &app.session.doc.cam;
     let last = cam.setup(SETUP).and_then(|s| s.operations.iter().rev().find(|op| matches!(op, CamOperation::Part { .. })));
-    if let Some(CamOperation::Part { tool, material, thickness, tier, hold, geometry, pockets, threads, thread_tool, thread_fit, .. }) = last {
+    if let Some(CamOperation::Part { tool, material, thickness, tier, hold, geometry, pockets, threads, thread_tool, thread_fit, stock, .. }) = last {
+        // A steel part's stock.
+        if let Some(stock) = stock {
+            match &stock.shape {
+                CamStockShape::Blank { allowance } => (k.stock, k.allowance) = (0, allowance.as_str().to_owned()),
+                CamStockShape::Block { size: [x, y] } => (k.stock, k.block_x, k.block_y) = (1, x.as_str().to_owned(), y.as_str().to_owned()),
+            }
+            k.drilled = stock.drilled.as_ref().map(|d| d.as_str().to_owned()).unwrap_or_default();
+        }
         // Its threads, while their holes are still there (the holes are read as the rows are drawn).
         k.threads = threads.iter().map(|t| (spot(t.at), t.thread.clone())).collect();
         if let Some(t) = thread_tool.and_then(|n| cam.tool(n)).filter(|_| !threads.is_empty()) {
@@ -397,6 +460,12 @@ pub fn remembered(old: &str, k: &CutOut) -> String {
     memory.hold = HOLDS.get(k.hold).map_or("", |h| h.0).to_owned();
     memory.thickness = k.thickness.trim().to_owned();
     memory.pocket_depth = k.pocket_depth.trim().to_owned();
+    if k.steel() {
+        memory.stock = STOCKS.get(k.stock).map_or("", |st| st.0).to_owned();
+        (memory.allowance, memory.block_x, memory.block_y) =
+            (k.allowance.trim().to_owned(), k.block_x.trim().to_owned(), k.block_y.trim().to_owned());
+        memory.drilled = k.drilled.trim().to_owned();
+    }
     if !k.threads.is_empty() {
         let mill = k.typed_mill();
         memory.thread_mills.retain(|c| !c.same(&mill));
@@ -424,8 +493,20 @@ fn params(k: &CutOut) -> Result<Value, String> {
         "flutes": k.flutes + 1,
         "flute_length": text(&k.flute_length, "Flute length")?,
         "tier": TIERS.get(k.tier).map_or("standard", |t| t.0),
-        "hold": HOLDS.get(k.hold).map_or("tabs", |h| h.0),
     });
+    // Steel: the stock it is cut from, and nothing it does not take (a hold-down, pockets, threads).
+    if k.steel() {
+        let mut stock = match STOCKS.get(k.stock).map(|st| st.0) {
+            Some("block") => json!({"kind": "block", "size": [text(&k.block_x, "Block size X")?, text(&k.block_y, "Block size Y")?]}),
+            _ => json!({"kind": "blank", "allowance": text(&k.allowance, "Left on every edge")?}),
+        };
+        if !k.drilled.trim().is_empty() {
+            stock["drilled"] = json!(k.drilled.trim());
+        }
+        asked["stock"] = stock;
+        return Ok(asked);
+    }
+    asked["hold"] = json!(HOLDS.get(k.hold).map_or("tabs", |h| h.0));
     if k.pocket_sketch != 0 && k.pocket_sketch != k.sketch {
         asked["pockets"] = json!([{"sketch": k.pocket_sketch, "depth": text(&k.pocket_depth, "Pocket depth")?}]);
     }
@@ -558,6 +639,38 @@ fn report(reply: &Value) -> Vec<String> {
         // The thread file's own extents are inside the cuts': its time, cuts and issues are told.
         out.extend(threads.into_iter().enumerate().filter(|(i, _)| *i != 1 && *i != 2).map(|(_, line)| line));
     }
+    // Steel: where its stock is to lie, then its second program, the outside's.
+    let tr = solidcraft_ui_text::tr_label;
+    let stock = &reply["stock"];
+    if stock.is_object() {
+        let (lo, hi) = (&stock["min"], &stock["max"]);
+        out.insert(
+            1.min(out.len()),
+            format!(
+                "{}: X {} … {}   Y {} … {} mm ({} {} mm)",
+                tr("Stock"),
+                number(&lo[0]),
+                number(&hi[0]),
+                number(&lo[1]),
+                number(&hi[1]),
+                tr("placed within"),
+                number(&stock["margin"])
+            ),
+        );
+    }
+    let outside = &reply["outside"];
+    if outside.is_object() {
+        if let Some(first) = out.first_mut() {
+            *first = format!("{}: {} min", tr("Openings cutting time"), number(&reply["readback"]["cut_minutes"]));
+        }
+        let mut told = outside.clone();
+        told["operation"] = reply["operation"].clone();
+        let mut second = lines(&told);
+        if let Some(first) = second.first_mut() {
+            *first = format!("{}: {} min", tr("Outside cutting time"), number(&outside["readback"]["cut_minutes"]));
+        }
+        out.extend(second);
+    }
     out
 }
 
@@ -586,7 +699,8 @@ fn planned_for(app: &SolveApp, k: &CutOut) -> String {
             app.session.revision,
             (k.sketch, k.pocket_sketch, &k.pocket_depth),
             (k.material, &k.thickness, &k.diameter, k.flutes, &k.flute_length, k.tier, k.hold),
-            (&k.threads, &k.tm_diameter, k.tm_flutes, &k.tm_reach, &k.tm_fit)
+            (&k.threads, &k.tm_diameter, k.tm_flutes, &k.tm_reach, &k.tm_fit),
+            (k.stock, &k.allowance, &k.block_x, &k.block_y, &k.drilled)
         )
     )
 }
@@ -606,8 +720,9 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut CutOut) -> bool {
         combo(ui, "cut_out_sketch", &labels, &mut at);
         k.sketch = list.get(at).map_or(0, |s| s.0);
     });
-    // Pockets come from another sketch than the outline's: the first row is no pockets.
-    let others: Vec<&(u64, String)> = list.iter().filter(|s| s.0 != k.sketch).collect();
+    // Pockets come from another sketch than the outline's: the first row is no pockets. Steel has none.
+    let steel = k.steel();
+    let others: Vec<&(u64, String)> = list.iter().filter(|s| s.0 != k.sketch && !steel).collect();
     if !others.is_empty() {
         form_row(ui, "Pocket sketch", |ui| {
             let labels: Vec<&str> = std::iter::once(tr("No pockets")).chain(others.iter().map(|s| s.1.as_str())).collect();
@@ -648,10 +763,37 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut CutOut) -> bool {
         let labels: Vec<&str> = TIERS.iter().map(|t| tr(t.1)).collect();
         combo(ui, "cut_out_tier", &labels, &mut k.tier);
     });
-    form_row(ui, "Hold-down", |ui| {
-        let labels: Vec<&str> = HOLDS.iter().map(|h| tr(h.1)).collect();
-        combo(ui, "cut_out_hold", &labels, &mut k.hold);
-    });
+    if steel {
+        // What the steel is cut from: its passes are planned from the stock, so it must be told.
+        form_row(ui, "Stock", |ui| {
+            let labels: Vec<&str> = STOCKS.iter().map(|st| tr(st.1)).collect();
+            combo(ui, "cut_out_stock", &labels, &mut k.stock);
+            crate::scenario::publish_handle("dialog:cut_out:stock", ui.min_rect().center());
+        });
+        if STOCKS.get(k.stock).is_some_and(|st| st.0 == "block") {
+            form_row(ui, "Block size X", |ui| {
+                enter |= field(ui, &mut k.block_x);
+                crate::scenario::publish_handle("dialog:cut_out:block", ui.min_rect().center());
+            });
+            form_row(ui, "Block size Y", |ui| enter |= field(ui, &mut k.block_y));
+        } else {
+            form_row(ui, "Left on every edge", |ui| {
+                enter |= field(ui, &mut k.allowance);
+                crate::scenario::publish_handle("dialog:cut_out:allowance", ui.min_rect().center());
+            });
+        }
+        form_row(ui, "Holes drilled first", |ui| {
+            enter |= field(ui, &mut k.drilled);
+            crate::scenario::publish_handle("dialog:cut_out:drilled", ui.min_rect().center());
+        });
+        crate::ui_kit::text(ui, tr("cam.cut_out.steel_help"), crate::ui_kit::Text::Note("cut_out_steel_help"));
+    } else {
+        form_row(ui, "Hold-down", |ui| {
+            let labels: Vec<&str> = HOLDS.iter().map(|h| tr(h.1)).collect();
+            combo(ui, "cut_out_hold", &labels, &mut k.hold);
+            crate::scenario::publish_handle("dialog:cut_out:hold", ui.min_rect().center());
+        });
+    }
     // The part's round holes, each with a thread to choose; read again when the outline's sketch
     // or the design changes. A thread whose hole is gone is kept and shown, never dropped.
     let holes_of = format!("{:?}", (app.session.revision, k.sketch));
@@ -659,7 +801,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut CutOut) -> bool {
         (k.holes, k.thread_names) = holes(app, k.sketch);
         k.holes_of = holes_of;
     }
-    if !k.holes.is_empty() && !k.thread_names.is_empty() {
+    if !k.holes.is_empty() && !k.thread_names.is_empty() && !steel {
         crate::ui_kit::text(ui, tr("Threads in round holes"), crate::ui_kit::Text::Note("cut_out_threads"));
         let listed: Vec<Hole> = k.holes.iter().take(MAX_HOLE_ROWS).cloned().collect();
         for (i, hole) in listed.iter().enumerate() {
@@ -669,6 +811,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut CutOut) -> bool {
                 let was = k.thread_of(hole.at).and_then(|name| k.thread_names.iter().position(|n| n == name)).map_or(0, |n| n + 1);
                 let mut at = was;
                 combo(ui, &format!("cut_out_thread_{i}"), &labels, &mut at);
+                crate::scenario::publish_handle(&format!("dialog:cut_out:thread:{i}"), ui.min_rect().center());
                 if at != was {
                     let name = at.checked_sub(1).and_then(|n| k.thread_names.get(n)).cloned().unwrap_or_default();
                     k.set_thread(hole.at, &name);
@@ -683,7 +826,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut CutOut) -> bool {
     // Threads chosen where no round hole is now (the hole was moved or deleted, or another sketch
     // is the outline): each is shown, to be taken off, and the plan is refused while one is left.
     let there: Vec<[i64; 2]> = k.holes.iter().map(|h| spot(h.at)).collect();
-    let stale: Vec<([i64; 2], String)> = k.threads.iter().filter(|t| !there.contains(&t.0)).cloned().collect();
+    let stale: Vec<([i64; 2], String)> = k.threads.iter().filter(|t| !there.contains(&t.0) && !steel).cloned().collect();
     if !stale.is_empty() {
         crate::ui_kit::text(ui, tr("cam.cut_out.thread_stale"), crate::ui_kit::Text::Error("cut_out_thread_stale"));
         for (i, (spot_of, name)) in stale.iter().take(MAX_HOLE_ROWS).enumerate() {
@@ -698,7 +841,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut CutOut) -> bool {
             });
         }
     }
-    if !k.threads.is_empty() {
+    if !k.threads.is_empty() && !steel {
         // A thread mill used before is chosen by name, with the fit it was used at; the last row is a new one.
         if !k.thread_mills.is_empty() {
             form_row(ui, "Thread mill", |ui| {
@@ -764,8 +907,9 @@ pub fn run(app: &mut SolveApp, k: &CutOut) -> Result<(), String> {
         asked["path"] = json!(path);
         match app.run("cam.cut_out", asked) {
             Ok(reply) => {
-                // With threads there are two files, the cuts' and the threads': both are told.
-                let both = [&reply, &reply["thread"]];
+                // With threads there are two files, the cuts' and the threads'; of steel, the
+                // openings' and the outside's: both are told.
+                let both = [&reply, &reply["thread"], &reply["outside"]];
                 let warnings: usize = both.iter().map(|r| r["issues"].as_array().map_or(0, Vec::len)).sum();
                 let minutes: f64 = both.iter().filter_map(|r| r["readback"]["cut_minutes"].as_f64()).sum();
                 let files: Vec<&str> = both.iter().filter_map(|r| r["path"].as_str()).collect();
@@ -1127,5 +1271,89 @@ mod tests {
         other.frames(2);
         let k = form(&other);
         assert!(!k.refused && k.report.iter().any(|l| l.contains("Thread M6, 1 hole")), "{:?}", k.report);
+    }
+    /// A 30 x 20 mm plate with a 12 mm hole: small enough to plan in steel in a test.
+    fn steel_tab(h: &mut crate::scenario::Harness) {
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 20]})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [15, 10], "radius": 6})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+
+    #[test]
+    fn steel_asks_for_its_stock_and_saves_the_openings_and_the_outside_as_two_files() {
+        let mut h = crate::scenario::Harness::new();
+        steel_tab(&mut h);
+        h.app.start("cam.cut_out");
+        h.frames(3);
+        let steel = MATERIALS.iter().position(|m| m.0 == "steel").unwrap();
+        assert_eq!(MATERIALS[steel].1, "Mild steel");
+        // Carve Solid slots and pockets, so it does not offer steel.
+        assert!(carved_materials().len() + 1 == MATERIALS.len() && carved_materials().iter().all(|m| m.0 != "steel"));
+        // Aluminium has a hold-down and no stock to tell; steel has its stock and no hold-down,
+        // pockets or threads.
+        let shown = |row: &str| crate::scenario::handle_at(&format!("dialog:cut_out:{row}")).is_some();
+        assert!(shown("hold") && !shown("stock"));
+        edit(&mut h, |k| {
+            k.material = steel;
+            (k.thickness, k.diameter, k.flutes, k.flute_length) = ("3 mm".into(), "3 mm".into(), 3, "9 mm".into());
+        });
+        assert!(shown("stock") && shown("allowance") && shown("drilled") && !shown("hold") && !shown("block"));
+        assert!(crate::scenario::handles("dialog:cut_out:thread").is_empty(), "no thread is offered for a hole in steel");
+        let k = form(&h);
+        assert_eq!((k.stock, k.allowance.as_str(), k.drilled.as_str()), (0, "2 mm", ""));
+        // What is asked: the stock, and nothing steel does not take.
+        let asked = params(&k).unwrap();
+        assert_eq!(asked["stock"], json!({"kind": "blank", "allowance": "2 mm"}));
+        assert!(asked.get("hold").is_none() && asked.get("pockets").is_none() && asked.get("threads").is_none(), "{asked}");
+        // A block asks for its size; holes drilled first are told when a size is given.
+        edit(&mut h, |k| {
+            k.stock = 1;
+            (k.block_x, k.block_y, k.drilled) = ("36 mm".into(), "26 mm".into(), "7 mm".into());
+        });
+        assert!(shown("block") && !shown("allowance"));
+        assert_eq!(params(&form(&h)).unwrap()["stock"], json!({"kind": "block", "size": ["36 mm", "26 mm"], "drilled": "7 mm"}));
+        // Check lists the two programs, each with its time and cuts, and where the block is to lie.
+        h.step(&json!({"click":{"handle":"dialog:cut_out:check"}})).unwrap();
+        h.frames(2);
+        let k = form(&h);
+        assert!(!k.refused, "{:?}", k.report);
+        let line = |what: &str| k.report.iter().position(|l| l.contains(what)).unwrap_or_else(|| panic!("no line with {what}: {:?}", k.report));
+        assert!(line("Opening 1 clear") < line("Outside cutting time") && line("Outside cutting time") < line("Outside clear"));
+        assert!(k.report[line("Outside finish")].contains("12000 rpm") && k.report[line("Outside finish")].contains("1340 mm/min"));
+        assert!(
+            k.report[line("Stock")].contains("X -3 … 33")
+                && k.report[line("Stock")].contains("Y -3 … 23")
+                && k.report[line("Stock")].contains("1 mm"),
+            "{:?}",
+            k.report
+        );
+        assert!(k.report.iter().any(|l| l.contains("hold the part through its openings")), "{:?}", k.report);
+        assert!(k.paths.iter().any(|r| r.cutting));
+        // A plan that stops is read in the dialog: a 6 mm cutter is too fast at its edge for steel.
+        edit(&mut h, |k| k.diameter = "6 mm".into());
+        h.step(&json!({"click":{"handle":"dialog:cut_out:check"}})).unwrap();
+        h.frames(2);
+        let k = form(&h);
+        assert!(k.refused && k.report.iter().any(|l| l.contains("226 m/min")), "{:?}", k.report);
+        edit(&mut h, |k| k.diameter = "3 mm".into());
+        // Save writes both files and keeps the part with its stock; the choices are remembered.
+        let dir = h.dir.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(dir.join("tab.nc").to_string_lossy().into_owned())))));
+        h.step(&json!({"click":{"handle":"dialog:Save G-code…"}})).unwrap();
+        wait_for_picker(&mut h);
+        assert!(h.dir.join("tab-1-holes.nc").exists() && h.dir.join("tab-2-outside.nc").exists() && !h.dir.join("tab.nc").exists());
+        let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(status.contains("tab-1-holes.nc") && status.contains("tab-2-outside.nc"), "{status}");
+        let memory = Memory::read(&h.app.preferences.cut_out_memory);
+        assert_eq!(
+            (memory.material.as_str(), memory.stock.as_str(), memory.block_x.as_str(), memory.drilled.as_str()),
+            ("steel", "block", "36 mm", "7 mm")
+        );
+        // Opened again, the dialog starts from the part kept.
+        h.app.start("cam.cut_out");
+        h.frames(3);
+        let k = form(&h);
+        assert_eq!((k.material, k.stock, k.block_x.as_str(), k.block_y.as_str(), k.drilled.as_str()), (steel, 1, "36 mm", "26 mm", "7 mm"));
     }
 }
