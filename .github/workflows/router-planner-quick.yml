@@ -1,8 +1,8 @@
 # Fork-only workflow: the Router CAM planner's own tests, alone, for work in progress.
 #
-# The cloud workspace the Router CAM is written in can type-check the CAM crate but cannot build
-# its tests, so a push to the work-in-progress branch runs them here in a few minutes, without
-# the other crates' tests or a Windows build. This is a personal fork's check, not SolidCraft's CI.
+# A push to the work-in-progress branch runs the planner's tests and the linter here in a few
+# minutes, without the other crates' tests or a Windows build: a second machine's word on what
+# the cloud workspace ran. This is a personal fork's check, not SolidCraft's CI.
 name: Router planner quick
 
 on:
@@ -35,9 +35,7 @@ jobs:
         with:
           shared-key: router-planner-quick
       - name: Planner tests
-        run: cargo test -p solidcraft-cam --lib router -- --nocapture --include-ignored steel
-      - name: Planner tests (all of the router's)
         run: cargo test -p solidcraft-cam --lib router
       - name: Clippy (cam crate)
         if: always()
-        run: cargo clippy -p solidcraft-cam -- -D warnings
+        run: cargo clippy -p solidcraft-cam --all-targets -- -D warnings
