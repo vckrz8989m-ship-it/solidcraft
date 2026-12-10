@@ -1,0 +1,43 @@
+# Fork-only workflow: the Router CAM planner's own tests, alone, for work in progress.
+#
+# The cloud workspace the Router CAM is written in can type-check the CAM crate but cannot build
+# its tests, so a push to the work-in-progress branch runs them here in a few minutes, without
+# the other crates' tests or a Windows build. This is a personal fork's check, not SolidCraft's CI.
+name: Router planner quick
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [router-steel-wip]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: router-planner-quick-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  planner:
+    name: Planner tests (cam crate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          shared-key: router-planner-quick
+      - name: Planner tests
+        run: cargo test -p solidcraft-cam --lib router -- --nocapture --include-ignored steel
+      - name: Planner tests (all of the router's)
+        run: cargo test -p solidcraft-cam --lib router
+      - name: Clippy (cam crate)
+        if: always()
+        run: cargo clippy -p solidcraft-cam -- -D warnings
