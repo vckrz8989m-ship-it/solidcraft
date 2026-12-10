@@ -282,3 +282,114 @@ which records the maker's document behind each.
   no planner here makes. Adding the name would produce programs that break cutters.
 - A design saved with one of the new materials in a CAM setup will not open in a build older than
   this one.
+
+## Steel side cuts (2026-12-10)
+
+Status: design approved by Mark in chat on 2026-12-10 (the short version: thin side passes only,
+the two stocks, two programs a side for the change of hold-down, the flip on pins in two round
+holes, the upstream clearing as the engine, built in the order below). Nothing of it is built.
+
+Why: Mark wants mild steel parts from the router: plasma-cut blanks cleaned up to size, and parts
+from bought blocks where the plate is thicker than his plasma cuts. The spindle cannot turn below
+12,000 rpm, so steel takes only a 3 to 4 mm coated cutter in narrow side cuts (see "More
+materials"). He is new to CNC: the program must make those cuts and no others, with no numbers
+entered by hand. Agreed in chat: both kinds of stock, holes opened from holes already there, slots
+and pockets refused with the reason, and a flip for parts deeper than the cutter reaches.
+
+Goals:
+- `steel` (mild steel: 1018, A36) is a material of Cut Out Part and `cam.cut_out`. A steel part is
+  planned by a planner of its own (`router/steel.rs`), never by the plate planner.
+- Every cut in steel is a side pass: about 7% of the cutter wide, at most one cutter diameter deep,
+  entered from open air beside the stock or inside a hole that is already there.
+- Two kinds of stock: a blank cut to the part's shape with material left on every edge, and a
+  rectangular block larger than the part.
+- A part thicker than the cutter's flutes is cut half from each side, flipped on two pins.
+
+Not goals: stainless, tool steel or any other steel; pockets, slots, threads, chamfers and 3D
+carving in steel; drilling; facing a block down to thickness (the block is as thick as the part);
+writing the blank's outline for the plasma table; choosing where zero is (it stays the sketch's
+origin); stock drawn as a sketch.
+
+It would be a failure if any steel program plunged into material, cut a slot, or let more of the
+cutter's edge into the steel than planned; or if a plan that cannot keep to that were written anyway.
+
+Approaches considered:
+1. Rings: the part's outline repeated a pass width apart, from outside the stock inward. Simple and
+   smooth, but each ring bites several times deeper in every inside corner and wherever the stock is
+   uneven; holding that down would mean writing an engagement planner here.
+2. The upstream adaptive clearing (`adaptive_in`), told what the stock is (chosen): it walks with a
+   set share of the cutter's edge in material and never more than a limit, goes down in open air and
+   cuts in from there. The upstream `engagement` measure then checks the finished paths against the
+   stock itself, independently of the planner, before anything is written.
+3. The generic `cam.op.contour` with feeds typed in, as the router skill says today: every number is
+   the user's, and nothing stops a slot. Not for a beginner.
+
+How it works:
+- Material: `Material::Steel` in `router/feeds.rs`: 110 m/min, chip 0.010 / 0.012 / 0.015 mm up to
+  3.5 mm (the table's bands above that), every flute a full share, no chip under 0.010 mm, cutting
+  force 1800 N/mm² (an estimate). `recipe` gives steel an adaptive or a finishing recipe only; a slot,
+  pocket or bore recipe is refused with the reason. The plate planner, `cam.op.part` without the
+  steel stock, Carve Solid and threads refuse steel the same way.
+- Cutter: a flat end mill of 2 to 4.8 mm (at 12,000 rpm 4.8 mm is 180 m/min, the top of the makers'
+  range for coated cutters in narrow cuts); larger is refused with its surface speed. The coating
+  cannot be checked: the plan says an AlTiN or TiAlN coated carbide cutter is assumed.
+- Passes: width 7% of the diameter at every tier (the narrowest at which the feeds module's chip
+  thinning keeps the real chip at the planned thickness); depth a level 0.5, 1 and 1 diameter
+  (careful, standard, bold); the chip by tier. Engagement limit 40°. Walls are left 0.1 mm by the
+  clearing and finished level by level in one lap entered on an arc from cleared space, at a feed
+  that keeps a 0.010 mm chip in so light a cut. No spring pass (a pass that cuts nothing rubs).
+  These five numbers are the builder's to settle by measurement (see "Left to the builder").
+- Stock, one of:
+  - `blank`: the part's own shape with at most `allowance` left on every edge, inside and out
+    (default 2 mm, 0.5 to 10): what the plasma table cuts. An opening counts as cut by the plasma when
+    the cutter fits it, as the blank has it, with 1 mm to spare all round.
+  - `block`: a rectangle `block` X by Y (mm) centred on the part's bounding box, at least 1 mm larger
+    than the part all round.
+  - `drilled` (either kind, optional): the diameter of the holes drilled beforehand at the centre of
+    every round opening the stock does not already have. The cutter needs 1 mm to spare in it.
+  The stock is taken 1 mm larger than said on every edge (and its holes 1 mm smaller), for how it was
+  cut and where it was put down. The first laps cut air where it is not.
+- Openings first, nearest first, then the outside. An opening the cutter cannot start in (no hole
+  there, or too small a one) is left alone and said, with what to drill and where; a round one may
+  simply be drilled to size by hand. Any other material the walks cannot clear within the limit (a
+  slot, a neck narrower than the cutter with room to turn) stops the plan, naming the place. Corners
+  sharper than the cutter are left round, as in every material, and said.
+- Hold-down: a blank has nothing round it to clamp, and a block's surround is cut away. So the job
+  is two programs with the same cutter and zero: `-1-holes` (held by its edges) and `-2-outside`
+  (held through its finished holes, or stuck down; the plan warns that nothing else holds it). A part
+  without openings gets the one program and the warning.
+- Flip: when the cut is deeper than the flutes and `flip` is on, each side is cut to half the
+  thickness and 0.5 mm; without `flip` the plan stops and offers it. The part turns over left to
+  right about the middle of its bounding box; the second side's programs (`-3-holes-flipped`,
+  `-4-outside-flipped`) are the mirrored part in the same XY zero. Two round openings (`pins`, named
+  by their centres as threads are; the two farthest apart by default) locate it: a fifth program,
+  `-0-pins`, bores two pin holes (`pin_diameter`, 8 mm deep) in the wooden board under the part at
+  their mirrored places, with its own Z zero on the board, run before the stock is put down. A pin
+  smaller than its hole is warned of with the play it leaves. Fewer than two round openings: no flip.
+- Check before writing: every program's path is measured against the stock with
+  `engagement::engagement`. More than the limit anywhere outside an air move stops the plan with the
+  place; so does a cutting move that starts in material.
+- Check tells: where the stock's left and front edges are in work coordinates and how closely it must
+  be placed (1 mm); each opening's fate; the two (or five) programs with their times; the cautions:
+  air blast or a steady mist, never drips; chips hot, sharp and magnetic, cover the screws and rails;
+  grind dross off a plasma edge, which is harder than the steel under it (reported widely, not
+  measured here).
+- Saved part: `cam.op.part` keeps `stock` (kind, allowance or block size, drilled), `flip`, `pins`
+  and `pin_diameter`: one pending format file. A design holding them does not open in older builds.
+- Dialog: choosing Steel shows the stock rows in place of hold-down, pockets and threads; Check and
+  Save G-code as now. Strings in `assets/locales/pending/router-cam.json`.
+
+Limits to state: one cutter size range and one steel; about 230 mm square with a 3 mm cutter (the
+clearing's raster); slow (roughly 0.7 cm³ a minute: a 2 mm skin round a 300 mm outline in 6 mm
+plate is some ten minutes of cutting and as much again in air and finishing); the clearing writes
+many short moves, and whether the controller holds the feed through them is to be seen in an air
+cut; a witness line at mid-thickness on a flipped part; pins in a wooden board locate to a tenth of
+a millimetre at best; every number is a starting point for a test cut in scrap.
+
+Left to the builder: the pass width, the engagement limit, the finishing skin, the 1 mm margins and
+the crumb threshold, after a trial of the clearing on a demo part (a 60 x 40 plate with a 10 mm
+hole, as a 2 mm blank and as an 80 x 60 block) run in the fork's tests workflow, since the CAM
+crate does not build in the cloud workspace; message wording; the dialog's layout.
+
+Order of work: (1) the trial above; (2) one-sided steel, both stocks, as a build; (3) the flip as
+the build after it.
