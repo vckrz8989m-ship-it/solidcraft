@@ -264,3 +264,21 @@ Errors: every failure is a `Result` with a message that says what to change (for
 - Pull request 2881's wiring targets an older version of the library; the port is real work.
 - A full Windows build has not been run from this fork yet; step 1 exists to find out.
 - All feeds are estimates until cut on this machine.
+
+## More materials (2026-12-10)
+
+Seven materials join the first seven in `router/feeds.rs`, the dialogs and the `cam.*` commands:
+`acetal`, `polycarbonate`, `nylon` (also ABS, PVC, polypropylene), `peek` (also PET-P), `fiberglass`
+(G10, FR4), `carbon_fibre` and `copper`. Their numbers are the ones in Mark's materials table
+(`materials.json` of the router-materials-library skill, printed in his vault's CNC Offline Library),
+which records the maker's document behind each.
+
+- For the two laminates the chip is the feed per turn of a burr-style cutter, so the share per flute
+  is 1, 1/2, 1/3: the feed does not rise with the flute count. Enter such a cutter as one flute.
+- `Material::caution` says what no feed can (acetal's fumes, oil on polycarbonate, laminate dust,
+  copper grabbing). The recipe carries it as a warning, so Check shows it once.
+- Mild steel is left out on purpose. The planners cut slots, pockets and full-depth walls; steel on
+  a spindle that cannot go below 12,000 rpm takes only narrow side cuts with a 3-4 mm cutter, which
+  no planner here makes. Adding the name would produce programs that break cutters.
+- A design saved with one of the new materials in a CAM setup will not open in a build older than
+  this one.

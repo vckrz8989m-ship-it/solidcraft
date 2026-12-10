@@ -57,7 +57,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     ),
     CommandSpec::new("cam.op.part", "Cut Out Part", part_cmd).icon("cut").params(
         "setup; name; tool (number); sketch?: id or name, with profiles?; faces?; or outer/regions; holes?; \
-         material: aluminum|aluminum_soft|brass|acrylic|soft_plastic|hardwood|softwood; thickness (of the plate); \
+         material: aluminum|aluminum_soft|brass|acrylic|soft_plastic|hardwood|softwood|acetal|polycarbonate|nylon|peek|fiberglass|carbon_fibre|copper; thickness (of the plate); \
          tier?: careful|standard|bold (default standard); top? (the plate's top, default 0); finish_stock? (default 0.2 mm); \
          break_through? (below the plate, default 0.2 mm); coolant?: bool (default true); \
          hold?: tabs|none (default tabs: three to eight holding tabs are left round the outside); \
@@ -71,7 +71,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     ),
     CommandSpec::new("cam.cut_out", "Cut Out Part to G-code", cut_out_cmd).icon("cut").params(
         "sketch?: id or name (default the newest sketch), with profiles?; faces?; or outer/regions; holes?; \
-         material: aluminum|aluminum_soft|brass|acrylic|soft_plastic|hardwood|softwood; thickness (of the plate); \
+         material: aluminum|aluminum_soft|brass|acrylic|soft_plastic|hardwood|softwood|acetal|polycarbonate|nylon|peek|fiberglass|carbon_fibre|copper; thickness (of the plate); \
          tool?: number of a defined tool, or tool_diameter with flutes? (default 1) and flute_length? (default 3 diameters): \
          a tool of that size is used, or defined under the next free number; tier?: careful|standard|bold; hold?: tabs|none; pockets?: [{sketch, depth}] as cam.op.part; \
          threads?: [{at: [x, y], thread}] (a round opening by its centre in the setup's XY, as cam.holes lists them, and a thread: \
@@ -96,7 +96,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     ),
     CommandSpec::new("cam.carve", "Carve Solid to G-code", carve_cmd).icon("cut").noundo().params(
         "body?: name (default the design's only body); \
-         material: aluminum|aluminum_soft|brass|acrylic|soft_plastic|hardwood|softwood; \
+         material: aluminum|aluminum_soft|brass|acrylic|soft_plastic|hardwood|softwood|acetal|polycarbonate|nylon|peek|fiberglass|carbon_fibre|copper; \
          tool_diameter, with flutes? (default 1) and flute_length? (default 3 diameters): the flat end mill that roughs and cuts the walls; \
          finish_diameter?, with finish_kind?: ball|flat (default ball), finish_flutes? (default 2) and finish_flute_length? \
          (default 3 diameters): the cutter of the finishing passes (left out, the roughing cutter makes them); \
@@ -127,7 +127,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          against the toolpaths; with a machine, an issue that would stop the program is an error.",
     ),
     CommandSpec::new("cam.feeds", "Feeds and Speeds", feeds_cmd).icon("settings").params(
-        "material: aluminum|aluminum_soft|brass|acrylic|soft_plastic|hardwood|softwood; \
+        "material: aluminum|aluminum_soft|brass|acrylic|soft_plastic|hardwood|softwood|acetal|polycarbonate|nylon|peek|fiberglass|carbon_fibre|copper; \
          kind: slot|pocket|adaptive|finish|bore; tool?: number of a defined tool, or diameter (mm) with flutes? (default 1); \
          tier?: careful|standard|bold (default standard); rpm?; width?; depth? (mm; for a bore the helix pitch); \
          machine?: (default flexihal-router); apply?: bool (write the speed, feeds, depth and width into the tool) → \
@@ -411,8 +411,8 @@ fn part_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let name = str_(p, "name").map(str::trim).filter(|n| !n.is_empty() && n.len() <= 128).ok_or_else(|| bad(cmd, "`name` is required"))?.to_string();
     let tool = num(p, "tool").filter(|n| *n >= 1.0 && n.fract() == 0.0).map(|n| n as u32).ok_or_else(|| bad(cmd, "`tool` must be a tool number"))?;
     let cutter = s.doc.cam.tool(tool).cloned().ok_or_else(|| bad(cmd, format!("no tool {tool} (cam.tool.define first)")))?;
-    let material: Material = word(cmd, p, "material", "aluminum, aluminum_soft, brass, acrylic, soft_plastic, hardwood or softwood")?
-        .ok_or_else(|| bad(cmd, "`material` is required: aluminum, aluminum_soft, brass, acrylic, soft_plastic, hardwood or softwood"))?;
+    let material: Material = word(cmd, p, "material", "aluminum, aluminum_soft, brass, acrylic, soft_plastic, hardwood, softwood, acetal, polycarbonate, nylon, peek, fiberglass, carbon_fibre or copper")?
+        .ok_or_else(|| bad(cmd, "`material` is required: aluminum, aluminum_soft, brass, acrylic, soft_plastic, hardwood, softwood, acetal, polycarbonate, nylon, peek, fiberglass, carbon_fibre or copper"))?;
     let tier: Tier = word(cmd, p, "tier", "careful, standard or bold")?.unwrap_or_default();
     let machine = machine_named(cmd, str_(p, "machine").unwrap_or(DEFAULT_MACHINE))?;
     let threads = threads_param(cmd, p)?;
@@ -1016,8 +1016,8 @@ fn cut_out_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     if setup.operations.len() >= MAX_OPS && !setup.operations.iter().any(|o| o.name() == name) {
         return Err(bad(cmd, format!("a setup has at most {MAX_OPS} operations")));
     }
-    let material: Material = word(cmd, p, "material", "aluminum, aluminum_soft, brass, acrylic, soft_plastic, hardwood or softwood")?
-        .ok_or_else(|| bad(cmd, "`material` is required: aluminum, aluminum_soft, brass, acrylic, soft_plastic, hardwood or softwood"))?;
+    let material: Material = word(cmd, p, "material", "aluminum, aluminum_soft, brass, acrylic, soft_plastic, hardwood, softwood, acetal, polycarbonate, nylon, peek, fiberglass, carbon_fibre or copper")?
+        .ok_or_else(|| bad(cmd, "`material` is required: aluminum, aluminum_soft, brass, acrylic, soft_plastic, hardwood, softwood, acetal, polycarbonate, nylon, peek, fiberglass, carbon_fibre or copper"))?;
     let op = CamOperation::Part {
         name: name.clone(),
         tool: tool.number,
@@ -1238,8 +1238,8 @@ fn carve_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let machine = machine_named(cmd, str_(p, "machine").unwrap_or(DEFAULT_MACHINE))?;
     let dry_run = bool_(p, "dry_run").unwrap_or(false);
     let with_paths = bool_(p, "paths").unwrap_or(false);
-    let material: Material = word(cmd, p, "material", "aluminum, aluminum_soft, brass, acrylic, soft_plastic, hardwood or softwood")?
-        .ok_or_else(|| bad(cmd, "`material` is required: aluminum, aluminum_soft, brass, acrylic, soft_plastic, hardwood or softwood"))?;
+    let material: Material = word(cmd, p, "material", "aluminum, aluminum_soft, brass, acrylic, soft_plastic, hardwood, softwood, acetal, polycarbonate, nylon, peek, fiberglass, carbon_fibre or copper")?
+        .ok_or_else(|| bad(cmd, "`material` is required: aluminum, aluminum_soft, brass, acrylic, soft_plastic, hardwood, softwood, acetal, polycarbonate, nylon, peek, fiberglass, carbon_fibre or copper"))?;
     let rough = cutter_param(s, cmd, p, "tool_", 1, ToolKind::FlatEndmill, 1)?
         .ok_or_else(|| bad(cmd, "`tool_diameter` is required: the roughing cutter's"))?;
     let finish_kind = match str_(p, "finish_kind") {
@@ -1415,7 +1415,7 @@ fn word<T: serde::de::DeserializeOwned>(cmd: &str, p: &Value, k: &str, choices: 
 fn feeds_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "cam.feeds";
     let machine = machine_named(cmd, str_(p, "machine").unwrap_or("flexihal-router"))?;
-    let materials = "aluminum, aluminum_soft, brass, acrylic, soft_plastic, hardwood, softwood";
+    let materials = "aluminum, aluminum_soft, brass, acrylic, soft_plastic, hardwood, softwood, acetal, polycarbonate, nylon, peek, fiberglass, carbon_fibre, copper";
     let material: Material = word(cmd, p, "material", materials)?.ok_or_else(|| bad(cmd, format!("`material` is required ({materials})")))?;
     let kinds = "slot, pocket, adaptive, finish, bore";
     let kind: CutKind = word(cmd, p, "kind", kinds)?.ok_or_else(|| bad(cmd, format!("`kind` is required ({kinds})")))?;

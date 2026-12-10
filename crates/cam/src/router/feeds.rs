@@ -11,8 +11,12 @@
 //!
 //! The chip thicknesses for aluminium follow the cutter maker's published chip loads for
 //! single-flute cutters in aluminium on routers, with their low end taken as this table's high
-//! one: a light gantry is not the machine those were measured on. The other materials are
-//! estimates. Every recipe is a place to start a test cut from, not a promise.
+//! one: a light gantry is not the machine those were measured on. Acetal, the glass and carbon
+//! laminates and copper follow their makers' published speeds and chip loads in the same way
+//! (the plastics makers' machining guides, the router-bit makers' charts for single-flute and
+//! burr-style cutters, a carbide maker's general chart); for the laminates the chip is the feed
+//! per turn of a burr-style cutter entered as one flute. The other materials are estimates.
+//! Every recipe is a place to start a test cut from, not a promise.
 
 use std::f64::consts::PI;
 
@@ -35,6 +39,19 @@ pub enum Material {
     Hardwood,
     /// Softwood, plywood, MDF.
     Softwood,
+    /// Acetal (POM, Delrin).
+    Acetal,
+    Polycarbonate,
+    /// Nylon, ABS, PVC, polypropylene.
+    Nylon,
+    /// PEEK and PET-P, unfilled.
+    Peek,
+    /// Glass-epoxy laminate: G10, FR4.
+    Fiberglass,
+    /// Carbon fibre plate.
+    CarbonFibre,
+    /// Copper 110 and oxygen-free copper.
+    Copper,
 }
 
 /// Chip thickness (mm) of a single-flute cutter up to a diameter: careful, standard, bold.
@@ -130,12 +147,84 @@ impl Material {
                 thinnest_chip: 0.050,
                 ramp: 0.4,
             },
+            Material::Acetal => Data {
+                surface_speed: 250.0,
+                cutting_force: 150.0,
+                bands: &[(3.5, [0.080, 0.120, 0.150]), (7.0, [0.150, 0.220, 0.300]), (f64::INFINITY, [0.220, 0.300, 0.400])],
+                per_flute: [1.0, 0.7, 0.5],
+                thinnest_chip: 0.060,
+                ramp: 0.6,
+            },
+            Material::Polycarbonate => Data {
+                surface_speed: 200.0,
+                cutting_force: 150.0,
+                bands: &[(3.5, [0.050, 0.080, 0.120]), (7.0, [0.080, 0.120, 0.180]), (f64::INFINITY, [0.120, 0.180, 0.250])],
+                per_flute: [1.0, 0.7, 0.5],
+                thinnest_chip: 0.040,
+                ramp: 0.5,
+            },
+            Material::Nylon => Data {
+                surface_speed: 300.0,
+                cutting_force: 120.0,
+                bands: &[(3.5, [0.080, 0.120, 0.160]), (7.0, [0.130, 0.200, 0.280]), (f64::INFINITY, [0.200, 0.300, 0.400])],
+                per_flute: [1.0, 0.7, 0.5],
+                thinnest_chip: 0.060,
+                ramp: 0.6,
+            },
+            Material::Peek => Data {
+                surface_speed: 200.0,
+                cutting_force: 200.0,
+                bands: &[(3.5, [0.050, 0.080, 0.100]), (7.0, [0.080, 0.120, 0.160]), (f64::INFINITY, [0.120, 0.180, 0.240])],
+                per_flute: [1.0, 0.7, 0.5],
+                thinnest_chip: 0.040,
+                ramp: 0.5,
+            },
+            Material::Fiberglass => Data {
+                surface_speed: 170.0,
+                cutting_force: 300.0,
+                bands: &[(3.5, [0.050, 0.075, 0.100]), (7.0, [0.080, 0.120, 0.170]), (f64::INFINITY, [0.100, 0.150, 0.200])],
+                per_flute: [1.0, 0.5, 0.333],
+                thinnest_chip: 0.020,
+                ramp: 0.5,
+            },
+            Material::CarbonFibre => Data {
+                surface_speed: 150.0,
+                cutting_force: 300.0,
+                bands: &[(3.5, [0.030, 0.050, 0.075]), (7.0, [0.050, 0.075, 0.110]), (f64::INFINITY, [0.080, 0.120, 0.170])],
+                per_flute: [1.0, 0.5, 0.333],
+                thinnest_chip: 0.020,
+                ramp: 0.5,
+            },
+            Material::Copper => Data {
+                surface_speed: 250.0,
+                cutting_force: 1000.0,
+                bands: &[(3.5, [0.015, 0.025, 0.035]), (7.0, [0.030, 0.045, 0.060]), (f64::INFINITY, [0.040, 0.060, 0.080])],
+                per_flute: [1.0, 0.85, 0.75],
+                thinnest_chip: 0.012,
+                ramp: 0.5,
+            },
+        }
+    }
+
+    /// What to know before cutting this material that no feed or speed can say.
+    pub fn caution(self) -> Option<&'static str> {
+        match self {
+            Material::Acetal => Some("acetal: keep the chip thick and never let it burn, its fumes are formaldehyde"),
+            Material::Polycarbonate => Some("polycarbonate: air or water mist only, oil-based cutting fluid cracks it"),
+            Material::Fiberglass => {
+                Some("glass laminate: a burr-style cutter entered as 1 flute, climb cuts only, and the dust caught at the cutter")
+            }
+            Material::CarbonFibre => {
+                Some("carbon fibre: a burr-style cutter entered as 1 flute; its dust conducts electricity, keep it out of the electronics")
+            }
+            Material::Copper => Some("copper grabs the cutter: a sharp polished cutter, lubricant and light cuts"),
+            _ => None,
         }
     }
 
     /// Whether the chip thicknesses come from published chip loads, not from an estimate.
     pub fn is_sourced(self) -> bool {
-        matches!(self, Material::Aluminum)
+        matches!(self, Material::Aluminum | Material::Acetal | Material::Fiberglass | Material::CarbonFibre | Material::Copper)
     }
 }
 
@@ -405,6 +494,10 @@ pub fn recipe(request: &FeedRequest, machine: &MachineProfile) -> Result<Recipe>
         warnings.push(format!(
             "the machine needs arcs of at least {min_arc_radius:.1} mm radius to hold {feed:.0} mm/min: tighter turns are cut slower, with a thinner chip"
         ));
+    }
+
+    if let Some(caution) = request.material.caution() {
+        warnings.push(caution.to_owned());
     }
 
     Ok(Recipe {

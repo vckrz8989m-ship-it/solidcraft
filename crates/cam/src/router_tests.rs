@@ -197,6 +197,38 @@ fn recipes_for_aluminium_match_the_worked_table() {
 }
 
 #[test]
+fn the_added_materials_start_from_their_makers_numbers() {
+    let m = machine();
+    let table = [
+        (Material::Acetal, 6.35, 1, CutKind::Pocket, Tier::Careful, 12500.0, 1910.0),
+        (Material::Polycarbonate, 6.35, 1, CutKind::Pocket, Tier::Careful, 12000.0, 980.0),
+        (Material::Nylon, 3.175, 1, CutKind::Slot, Tier::Standard, 24000.0, 2300.0),
+        (Material::Peek, 6.35, 1, CutKind::Finish, Tier::Standard, 12000.0, 1300.0),
+        (Material::Fiberglass, 3.175, 1, CutKind::Slot, Tier::Careful, 17000.0, 680.0),
+        (Material::CarbonFibre, 3.175, 1, CutKind::Pocket, Tier::Standard, 15000.0, 770.0),
+        (Material::Copper, 6.35, 2, CutKind::Slot, Tier::Careful, 12500.0, 510.0),
+    ];
+    for (material, d, flutes, kind, tier, rpm, feed) in table {
+        let r = recipe(&FeedRequest { tier, ..FeedRequest::new(material, d, flutes, kind) }, &m).unwrap();
+        assert_eq!((r.rpm, r.feed), (rpm, feed), "{material:?} {d} mm {kind:?}");
+        assert_eq!(r.sourced, material.is_sourced());
+    }
+    // A burr-style cutter's chip is its feed per turn: the feed does not grow with the flute count.
+    let one = recipe(&FeedRequest { tier: Tier::Careful, ..FeedRequest::new(Material::Fiberglass, 3.175, 1, CutKind::Slot) }, &m).unwrap();
+    let two = recipe(&FeedRequest { tier: Tier::Careful, ..FeedRequest::new(Material::Fiberglass, 3.175, 2, CutKind::Slot) }, &m).unwrap();
+    assert_eq!(one.feed, two.feed);
+    // What no feed can say is said once, and the first materials stay quiet.
+    let carbon = recipe(&FeedRequest::new(Material::CarbonFibre, 3.175, 1, CutKind::Slot), &m).unwrap();
+    assert!(carbon.warnings.iter().any(|w| w.contains("conducts electricity")), "{:?}", carbon.warnings);
+    let lexan = recipe(&FeedRequest::new(Material::Polycarbonate, 6.35, 1, CutKind::Slot), &m).unwrap();
+    assert!(lexan.warnings.iter().any(|w| w.contains("oil-based")), "{:?}", lexan.warnings);
+    assert!(lexan.warnings.iter().any(|w| w.contains("below the spindle's slowest")), "{:?}", lexan.warnings);
+    assert!(Material::Aluminum.caution().is_none() && Material::Brass.caution().is_none());
+    let named: Material = serde_json::from_str("\"carbon_fibre\"").unwrap();
+    assert_eq!(named, Material::CarbonFibre);
+}
+
+#[test]
 fn recipes_respect_the_spindle_the_cutter_and_the_machine() {
     let m = machine();
     for (ratio, factor) in [(0.05, 2.294), (0.10, 1.667), (0.20, 1.25), (0.30, 1.091), (0.5, 1.0), (1.0, 1.0)] {

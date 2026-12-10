@@ -24,7 +24,7 @@ use solidcraft_engine::doc::cam::CamGeometry;
 use solidcraft_theme::Tokens;
 
 /// The materials, as `cam.cut_out` names them, and their labels.
-pub(crate) const MATERIALS: [(&str, &str); 7] = [
+pub(crate) const MATERIALS: &[(&str, &str)] = &[
     ("aluminum", "Aluminium 6061"),
     ("aluminum_soft", "Aluminium, soft or cast"),
     ("brass", "Brass"),
@@ -32,6 +32,13 @@ pub(crate) const MATERIALS: [(&str, &str); 7] = [
     ("soft_plastic", "HDPE and soft plastics"),
     ("hardwood", "Hardwood"),
     ("softwood", "Softwood, plywood and MDF"),
+    ("acetal", "Acetal (Delrin)"),
+    ("polycarbonate", "Polycarbonate"),
+    ("nylon", "Nylon, ABS and PVC"),
+    ("peek", "PEEK and PET"),
+    ("fiberglass", "G10 and FR4 fibreglass"),
+    ("carbon_fibre", "Carbon fibre plate"),
+    ("copper", "Copper"),
 ];
 /// How hard to cut, as `cam.cut_out` names it, and its label.
 pub(crate) const TIERS: [(&str, &str); 3] = [("careful", "Careful (first cut)"), ("standard", "Standard"), ("bold", "Bold (proven machine)")];
