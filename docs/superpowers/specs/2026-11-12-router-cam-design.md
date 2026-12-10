@@ -287,7 +287,8 @@ which records the maker's document behind each.
 
 Status: design approved by Mark in chat on 2026-12-10 (the short version: thin side passes only,
 the two stocks, two programs a side for the change of hold-down, the flip on pins in two round
-holes, the upstream clearing as the engine, built in the order below). Nothing of it is built.
+holes, the upstream clearing as the engine, built in the order below). One-sided steel is build 18;
+see "Built and tested" at the end of this section.
 
 Why: Mark wants mild steel parts from the router: plasma-cut blanks cleaned up to size, and parts
 from bought blocks where the plate is thicker than his plasma cuts. The spindle cannot turn below
@@ -422,3 +423,31 @@ notches and holes of several sizes; the trial is the ignored test
 
 Order of work: (1) the trial above; (2) one-sided steel, both stocks, as a build; (3) the flip as
 the build after it.
+
+Built and tested (2026-12-10):
+- One-sided steel, both stocks, is build 18 (commit `ee6882e1` on `router-layer-050`), installed on
+  the laptop beside the older builds; the Desktop shortcut opens it. Two things differ from the text
+  above: steel with no stock told is a blank with 2 mm left (it is not refused), and Carve Solid's
+  dialog does not list steel.
+- Tests (GitHub run 48656532297): 25 planner, 11 saved-design, 16 command and 6 dialog tests pass,
+  among them one of each for steel.
+- On the laptop, with the installed programs (scripts and results in
+  `Documents\Router CAM jobs\steel-check`):
+  - `solidcraft-cli.exe` writes the two files of a 30 x 20 x 3 mm tab with a Ø10 hole from a
+    36 x 26 block drilled Ø7 (4,200 and 20,964 lines; 0.8 and 5.4 minutes of cutting) and of the
+    60 x 40 x 6 mm demo plate with its Ø12 hole from a 2 mm blank (7,095 and 39,885 lines; 1.5 and
+    10.3 minutes). Planning takes 3 to 5 seconds a part in the release build.
+  - `gcode_check.py` finds no error in the four files. It warns once in each of the finishing
+    lap's rapid down to 1 mm above the level before: that is inside the space the side passes
+    cleared.
+  - grblHAL's check mode in the simulator refuses no line of the four files (72,144 lines).
+  - A 6 mm cutter, holding tabs and a block no larger than the part are refused with their
+    reasons; a block with no drilled hole is planned without its opening, with what to drill.
+  - The aluminium demo plate's program is line for line build 17's.
+  - The window (`solidcraft.exe`, with settings of its own) shows the steel rows in Cut Out Part
+    and Check's report with both programs' times.
+- Not tested: anything on the machine. No steel has been cut and no air cut run. The side passes
+  are short straight moves (0.3 mm on average): whether grblHAL holds 1130 mm/min through them at
+  the machine's acceleration decides whether the chip is the one planned, and is the first thing
+  to watch in an air cut. The 0.010 mm chip, the 7% width and the 46° and 70° limits are makers'
+  numbers and this trial's measurements, not cuts.

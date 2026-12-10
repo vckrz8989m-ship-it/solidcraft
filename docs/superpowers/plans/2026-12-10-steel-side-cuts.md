@@ -78,6 +78,7 @@
 
 ### Task 6: Build, install, check
 
-- [ ] Download the Windows artifact, verify its digest, install beside the other builds, repoint the shortcut last.
-- [ ] Through the control channel: the demo plate in steel as a blank writes two files; both through `gcode_check.py` and grblHAL's check mode in the simulator.
-- [ ] Spec: "Built on … and how far it is tested". Update the `router-materials-library` and `solidcraft-router-cam-fork` skills. Tell Mark what is tested and what is not.
+- [x] Download the Windows artifact, verify its digest, install beside the other builds, repoint the shortcut last. (Build 18, 2026-12-10.)
+- [x] The demo plate in steel as a blank and a tab from a block write two files each (through `solidcraft-cli.exe`, and the tab in the window); all four through `gcode_check.py` and grblHAL's check mode in the simulator.
+- [x] Spec: "Built and tested".
+- [ ] Update the `router-materials-library` and `solidcraft-router-cam-fork` skills (offered to Mark). Tell Mark what is tested and what is not.
