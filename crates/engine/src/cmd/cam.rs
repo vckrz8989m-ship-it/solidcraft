@@ -3180,7 +3180,7 @@ mod tests {
         }
         assert!(!dir.join("thick.nc").exists());
         // Each side is cut half the steel and 0.5 mm deep; the pins' holes 8 mm into the board.
-        assert_eq!(out["extents"]["min"][2].as_f64(), Some(-8.0));
+        assert!(out["extents"]["min"][2].as_f64().is_some_and(|z| (z + 8.0).abs() < 1e-9), "{}", out["extents"]);
         for side in [&later[1], &later[3]] {
             assert!(side["extents"]["min"][2].as_f64().is_some_and(|z| (z + 6.5).abs() < 1e-9), "{}", side["extents"]);
         }

@@ -1745,6 +1745,21 @@ fn a_thick_steel_part_is_cut_half_from_each_side_on_two_pins() {
     assert!(warned.iter().any(|w| w.contains("at most 5 mm above the board")), "{warned:?}");
     assert!(warned.iter().any(|w| w.contains("Ø8 mm pin") && w.contains("2 mm of play")), "{warned:?}");
     assert!(warned.iter().any(|w| w.contains("turned over")), "{warned:?}");
+    // Each of the five programs is written as G-code this machine takes, and reads back as its cuts.
+    let post = m.post().unwrap();
+    for (name, operations) in [
+        ("pins", &plan.pins),
+        ("holes", &plan.holes),
+        ("outside", &plan.outside),
+        ("holes, turned over", &flipped.holes),
+        ("outside, turned over", &flipped.outside),
+    ] {
+        let program = Program { name: name.into(), operations: operations.clone(), work_offset: Some(1) };
+        let text = emit(&program, &post).unwrap();
+        assert!(readback(&text, &program, &post).unwrap().within(), "{name}");
+        assert!(check_text(&text, &m).unwrap().iter().chain(&check_program(&program, &m).unwrap()).all(|i| i.severity != Severity::Error), "{name}");
+        assert!(!text.contains("M8") && text.trim_end().ends_with("M30"), "{name}");
+    }
     // The pins named: the 8 mm hole and one of the others, as drawn.
     cut.flip = Some(Flip { pins: Some([v(20.0, 8.0), v(10.0, 15.0)]), pin_diameter: 8.0 });
     let named = plan_steel(&part, &tool, &cut, &m).unwrap();
