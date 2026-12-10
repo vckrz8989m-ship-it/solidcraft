@@ -333,27 +333,36 @@ How it works:
 - Cutter: a flat end mill of 2 to 4.8 mm (at 12,000 rpm 4.8 mm is 180 m/min, the top of the makers'
   range for coated cutters in narrow cuts); larger is refused with its surface speed. The coating
   cannot be checked: the plan says an AlTiN or TiAlN coated carbide cutter is assumed.
-- Passes: width 7% of the diameter at every tier (the narrowest at which the feeds module's chip
-  thinning keeps the real chip at the planned thickness); depth a level 0.5, 1 and 1 diameter
-  (careful, standard, bold); the chip by tier. Engagement limit 40°. Walls are left 0.1 mm by the
-  clearing and finished level by level in one lap entered on an arc from cleared space, at a feed
-  that keeps a 0.010 mm chip in so light a cut. No spring pass (a pass that cuts nothing rubs).
-  These five numbers are the builder's to settle by measurement (see "Left to the builder").
+- Passes: width 7% of the diameter at every tier (about the narrowest at which the chip is thinned
+  no more than twice); depth a level 0.5, 1 and 1 diameter (careful, standard, bold); the chip by
+  tier. The clearing is planned for at most 40° of the cutter's edge in the steel. Walls are left
+  0.1 mm by the clearing and finished level by level in one lap entered on an arc from cleared
+  space, at a feed that keeps a 0.010 mm chip in so light a cut (steel's feeds follow the whole
+  chip thinning, not twice at most as the other materials'), slower where the wall curves round
+  the cutter by as much as that puts more of the edge in the skin. No spring pass (a pass that
+  cuts nothing rubs). The numbers are as the trial settled them (see "What the trial settled").
+- Walls are cut as a cutter in steel can follow them: an inside corner sharper than one and a half
+  times the cutter's radius (2.25 mm for a 3 mm cutter) is cut with that radius, and the plan says
+  so. A notch or gap of the outline the cutter cannot follow that way stops the plan with the
+  place; an opening narrower than that everywhere (a slot) is left alone and said.
 - Stock, one of:
   - `blank`: the part's own shape with at most `allowance` left on every edge, inside and out
     (default 2 mm, 0.5 to 10): what the plasma table cuts. An opening counts as cut by the plasma when
-    the cutter fits it, as the blank has it, with 1 mm to spare all round.
+    the cutter fits it, as the blank has it, with 2 mm to spare all round (the margin and 1 mm of
+    room to start in): with a 3 mm cutter and 2 mm left, a hole of 11 mm or more.
   - `block`: a rectangle `block` X by Y (mm) centred on the part's bounding box, at least 1 mm larger
     than the part all round.
   - `drilled` (either kind, optional): the diameter of the holes drilled beforehand at the centre of
-    every round opening the stock does not already have. The cutter needs 1 mm to spare in it.
+    every round opening the stock does not already have. The cutter needs 2 mm to spare in it all
+    round: 7 mm for a 3 mm cutter, 8 mm for a 4 mm one.
   The stock is taken 1 mm larger than said on every edge (and its holes 1 mm smaller), for how it was
   cut and where it was put down. The first laps cut air where it is not.
 - Openings first, nearest first, then the outside. An opening the cutter cannot start in (no hole
   there, or too small a one) is left alone and said, with what to drill and where; a round one may
-  simply be drilled to size by hand. Any other material the walks cannot clear within the limit (a
-  slot, a neck narrower than the cutter with room to turn) stops the plan, naming the place. Corners
-  sharper than the cutter are left round, as in every material, and said.
+  simply be drilled to size by hand. Any other material the side passes cannot clear within the
+  limit stops the plan, naming the opening or the outside.
+- One level of each clearing is planned, and the others are its moves at their own heights: the
+  stock is the same all the way down.
 - Hold-down: a blank has nothing round it to clamp, and a block's surround is cut away. So the job
   is two programs with the same cutter and zero: `-1-holes` (held by its edges) and `-2-outside`
   (held through its finished holes, or stuck down; the plan warns that nothing else holds it). A part
@@ -366,16 +375,18 @@ How it works:
   `-0-pins`, bores two pin holes (`pin_diameter`, 8 mm deep) in the wooden board under the part at
   their mirrored places, with its own Z zero on the board, run before the stock is put down. A pin
   smaller than its hole is warned of with the play it leaves. Fewer than two round openings: no flip.
-- Check before writing: every program's path is measured against the stock with
-  `engagement::engagement`. More than the limit anywhere outside an air move stops the plan with the
-  place; so does a cutting move that starts in material.
+- Check before writing: one level of every clearing and of its lap is measured against the stock
+  with `engagement::engagement`. More than 46° of the edge in the steel anywhere in the side passes
+  stops the plan with the place, and more than 70° on a lap (steel the passes left on the wall).
 - Check tells: where the stock's left and front edges are in work coordinates and how closely it must
   be placed (1 mm); each opening's fate; the two (or five) programs with their times; the cautions:
   air blast or a steady mist, never drips; chips hot, sharp and magnetic, cover the screws and rails;
   grind dross off a plasma edge, which is harder than the steel under it (reported widely, not
   measured here).
-- Saved part: `cam.op.part` keeps `stock` (kind, allowance or block size, drilled), `flip`, `pins`
-  and `pin_diameter`: one pending format file. A design holding them does not open in older builds.
+- Saved part: `cam.op.part` keeps `stock` (kind, allowance or block size, drilled): one pending
+  format file (`flip`, `pins` and `pin_diameter` come with the flip). A design holding it does not
+  open in older builds. `cam.cut_out` replies the openings' program as its own and the outside's as
+  `outside`, with `stock` (where the stock is to lie); `cam.post` takes `stage: holes | outside`.
 - Dialog: choosing Steel shows the stock rows in place of hold-down, pockets and threads; Check and
   Save G-code as now. Strings in `assets/locales/pending/router-cam.json`.
 
@@ -386,10 +397,28 @@ many short moves, and whether the controller holds the feed through them is to b
 cut; a witness line at mid-thickness on a flipped part; pins in a wooden board locate to a tenth of
 a millimetre at best; every number is a starting point for a test cut in scrap.
 
-Left to the builder: the pass width, the engagement limit, the finishing skin, the 1 mm margins and
-the crumb threshold, after a trial of the clearing on a demo part (a 60 x 40 plate with a 10 mm
-hole, as a 2 mm blank and as an 80 x 60 block) run in the fork's tests workflow, since the CAM
-crate does not build in the cloud workspace; message wording; the dialog's layout.
+Left to the builder: message wording; the dialog's layout.
+
+What the trial settled (2026-12-10; the 60 x 40 demo plate with a round hole, 6 mm thick, a 3 mm
+four-flute cutter, as a 2 mm blank and as an 80 x 60 block, and smaller plates with corners,
+notches and holes of several sizes; the trial is the ignored test
+`steel_trial_prints_what_the_clearing_does`):
+- The upstream clearing plans all of them with no helix and no lift and leaves nothing within
+  reach. Told to keep to 40°, its side passes measure 36° to 41° round an outside and 38° to 42° in
+  a hole with 1 mm of room round the cutter to start in; with 0.5 mm of room the first bite
+  measures 44° to 51°, and with 0.1 mm it finds nowhere to go down. So a starting hole needs 1 mm
+  of room beyond the margin, and a plan measuring more than 46° stops.
+- Told to keep to 36°, the clearing's own check of its path refused one outside by 2.4 µm, and
+  planned it at 40°. The planner tries 40°, then 38°, then 42°.
+- A finishing lap's first touch measures 40° to 51° (the skin is on both sides of the cutter
+  there); round an inside corner of the cutter's own radius 115°, of a radius a quarter larger 72°
+  to 80°, of one half larger 56° to 59°. So corners are cut at one and a half times the cutter's
+  radius, the lap is fed slower round them, and a lap measuring more than 70° stops the plan.
+- Times: the demo blank's outside is about 16 minutes of side passes and half a minute of laps,
+  its hole about a minute; the block's outside about 39 minutes. Planning and measuring one level
+  takes 10 to 40 seconds for these parts, on the window thread.
+- The CAM crate's tests do run in the cloud workspace once the kernel crate alone is built
+  unoptimised (`--config 'profile.dev.package.solidcore.opt-level=0'`): about a minute a change.
 
 Order of work: (1) the trial above; (2) one-sided steel, both stocks, as a build; (3) the flip as
 the build after it.
