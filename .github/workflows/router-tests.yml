@@ -39,11 +39,16 @@ jobs:
           df -h /
       - name: Planner tests (cam crate)
         run: cargo test -p solidcraft-cam --lib router
+      # Each crate's tests run even when an earlier crate's failed: a run is over an hour, and one
+      # run should say everything that is wrong.
       - name: Saved design tests (doc crate)
+        if: ${{ !cancelled() }}
         run: "cargo test -p solidcraft-doc --lib cam::"
       - name: Command tests (engine crate)
+        if: ${{ !cancelled() }}
         run: "cargo test -p solidcraft-engine --lib cmd::cam::"
       - name: Dialog tests (app crate)
+        if: ${{ !cancelled() }}
         run: cargo test -p solidcraft-ui-egui --lib -- dialogs_cut_out dialogs_carve
       - name: Disk left
         if: always()
