@@ -14,6 +14,9 @@
 //! part thicker than the cutter's flutes, turned over on two pins) it writes five: the pins'
 //! holes in the board, then each side's two.
 //!
+//! The openings the cutter leaves a piece in are listed too (`cam.holes` with the cutter): each
+//! is cut round its edge and its piece left, or milled away, as its row says.
+//!
 //! The part's round holes are listed (`cam.holes`), each with a thread to choose. Once one has
 //! a thread the dialog asks for the thread mill (those used before by name, each with the fit
 //! it was last used at), and Save G-code writes two files: the cuts, then the threads.
@@ -110,6 +113,18 @@ pub struct Hole {
     /// Its centre in the setup's XY (mm).
     pub at: [f64; 2],
     pub diameter: f64,
+}
+
+/// An opening the cutter leaves a piece in, as `cam.holes` lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Piece {
+    pub name: String,
+    /// A point inside the opening in the setup's XY (mm): its centre when it is round.
+    pub at: [f64; 2],
+    /// Its diameter when it is round.
+    pub diameter: Option<f64>,
+    /// Whether the piece is left unasked.
+    pub leave: bool,
 }
 
 /// A hole's centre to the micrometre: what a thread choice is kept by.
@@ -228,6 +243,11 @@ pub struct CutOut {
     /// The part's round holes, read for `holes_of` (the outline's sketch and the design).
     pub holes: Vec<Hole>,
     pub holes_of: String,
+    /// The openings the cutter in the fields leaves a piece in, read with the holes.
+    pub pieces: Vec<Piece>,
+    /// The openings told by hand: a point inside each to the micrometre, and whether its piece
+    /// is left (else the opening is milled away).
+    pub inside: Vec<([i64; 2], bool)>,
     /// The threads `cam.holes` offers, by name.
     pub thread_names: Vec<String>,
     /// The threads chosen: a hole's centre to the micrometre, and the thread's name.
@@ -277,6 +297,23 @@ impl CutOut {
         }
     }
 
+    /// Whether the piece inside the opening at `at` is left: as it was told by hand, else as it
+    /// is `unasked`.
+    pub fn leaves(&self, at: [f64; 2], unasked: bool) -> bool {
+        let key = spot(at);
+        self.inside.iter().find(|c| c.0 == key).map_or(unasked, |c| c.1)
+    }
+
+    /// Tell the opening at `at` to leave its piece or to be milled away. Told what it does
+    /// `unasked`, it is told nothing.
+    pub fn set_inside(&mut self, at: [f64; 2], leave: bool, unasked: bool) {
+        let key = spot(at);
+        self.inside.retain(|c| c.0 != key);
+        if leave != unasked {
+            self.inside.push((key, leave));
+        }
+    }
+
     /// Whether the material chosen is steel, which is cut from a stock told and has no hold-down,
     /// pockets or threads.
     pub fn steel(&self) -> bool {
@@ -294,15 +331,32 @@ impl CutOut {
     }
 }
 
-/// The round holes of the part `sketch` draws and the threads offered for them: what
-/// `cam.holes` replies on a copy of the design. None while the sketch gives no part.
-fn holes(app: &SolveApp, sketch: u64) -> (Vec<Hole>, Vec<String>) {
+/// The round holes of the part `sketch` draws, the threads offered for them, and the openings
+/// a cutter `diameter` across leaves a piece in: what `cam.holes` replies on a copy of the
+/// design. None while the sketch gives no part; no pieces while the diameter is no length.
+fn holes(app: &SolveApp, sketch: u64, diameter: &str) -> (Vec<Hole>, Vec<String>, Vec<Piece>) {
     if sketch == 0 {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
-    let asked = [("cam.holes".to_string(), json!({"sketch": sketch, "setup": SETUP}))];
-    let Ok(preview) = app.session.preview(&asked) else { return (Vec::new(), Vec::new()) };
-    let Some(reply) = preview.replies.first() else { return (Vec::new(), Vec::new()) };
+    let ask = |cutter: Option<&str>| {
+        let mut p = json!({"sketch": sketch, "setup": SETUP});
+        if let Some(d) = cutter {
+            p["tool_diameter"] = json!(d);
+        }
+        app.session.preview(&[("cam.holes".to_string(), p)])
+    };
+    let cutter = Some(diameter.trim()).filter(|d| !d.is_empty());
+    let Ok(preview) = ask(cutter).or_else(|_| ask(None)) else { return (Vec::new(), Vec::new(), Vec::new()) };
+    let Some(reply) = preview.replies.first() else { return (Vec::new(), Vec::new(), Vec::new()) };
+    let pieces = reply["pieces"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|q| {
+            let (x, y) = (q["at"][0].as_f64()?, q["at"][1].as_f64()?);
+            Some(Piece { name: q["name"].as_str()?.to_owned(), at: [x, y], diameter: q["diameter"].as_f64(), leave: q["leave"].as_bool()? })
+        })
+        .collect();
     let found = reply["holes"]
         .as_array()
         .into_iter()
@@ -313,7 +367,7 @@ fn holes(app: &SolveApp, sketch: u64) -> (Vec<Hole>, Vec<String>) {
         })
         .collect();
     let names = reply["threads"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::to_owned)).collect();
-    (found, names)
+    (found, names, pieces)
 }
 
 /// A number as a row's label shows it: at most three decimals.
@@ -363,6 +417,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         pocket_depth: "2 mm".into(),
         holes: Vec::new(),
         holes_of: String::new(),
+        pieces: Vec::new(),
+        inside: Vec::new(),
         thread_names: Vec::new(),
         threads: Vec::new(),
         thread_mills: Vec::new(),
@@ -425,7 +481,25 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     // The part cut out last gives the plate, the cutter and, while they are still there, its sketches.
     let cam = &app.session.doc.cam;
     let last = cam.setup(SETUP).and_then(|s| s.operations.iter().rev().find(|op| matches!(op, CamOperation::Part { .. })));
-    if let Some(CamOperation::Part { tool, material, thickness, tier, hold, geometry, pockets, threads, thread_tool, thread_fit, stock, .. }) = last {
+    if let Some(CamOperation::Part {
+        tool,
+        material,
+        thickness,
+        tier,
+        hold,
+        geometry,
+        pockets,
+        threads,
+        thread_tool,
+        thread_fit,
+        openings,
+        stock,
+        ..
+    }) = last
+    {
+        // What its openings were told, while the cutter still leaves a piece in them (the pieces
+        // are read as the rows are drawn).
+        k.inside = openings.iter().map(|o| (spot(o.at), json!(o.inside).as_str() == Some("leave"))).collect();
         // A steel part's stock.
         if let Some(stock) = stock {
             match &stock.shape {
@@ -542,6 +616,17 @@ fn params(k: &CutOut) -> Result<Value, String> {
     asked["hold"] = json!(HOLDS.get(k.hold).map_or("tabs", |h| h.0));
     if k.pocket_sketch != 0 && k.pocket_sketch != k.sketch {
         asked["pockets"] = json!([{"sketch": k.pocket_sketch, "depth": text(&k.pocket_depth, "Pocket depth")?}]);
+    }
+    // The openings told by hand to do other than they do unasked, each by the point `cam.holes`
+    // named it by, while the cutter still leaves a piece in it.
+    let openings: Vec<Value> = k
+        .pieces
+        .iter()
+        .filter(|piece| k.leaves(piece.at, piece.leave) != piece.leave)
+        .map(|piece| json!({"at": piece.at, "inside": if piece.leave { "mill" } else { "leave" }}))
+        .collect();
+    if !openings.is_empty() {
+        asked["openings"] = json!(openings);
     }
     // The threads chosen, each by its hole's centre as `cam.holes` told it. One whose hole is
     // not there now is asked for all the same, so that the plan says so and is refused: a
@@ -746,6 +831,7 @@ fn planned_for(app: &SolveApp, k: &CutOut) -> String {
             (k.sketch, k.pocket_sketch, &k.pocket_depth),
             (k.material, &k.thickness, &k.diameter, k.flutes, &k.flute_length, k.tier, k.hold),
             (&k.threads, &k.tm_diameter, k.tm_flutes, &k.tm_reach, &k.tm_fit),
+            &k.inside,
             (k.stock, &k.allowance, &k.block_x, &k.block_y, &k.drilled, k.flip, &k.pin)
         )
     )
@@ -852,9 +938,9 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut CutOut) -> bool {
     }
     // The part's round holes, each with a thread to choose; read again when the outline's sketch
     // or the design changes. A thread whose hole is gone is kept and shown, never dropped.
-    let holes_of = format!("{:?}", (app.session.revision, k.sketch));
+    let holes_of = format!("{:?}", (app.session.revision, k.sketch, k.diameter.trim()));
     if k.holes_of != holes_of {
-        (k.holes, k.thread_names) = holes(app, k.sketch);
+        (k.holes, k.thread_names, k.pieces) = holes(app, k.sketch, &k.diameter);
         k.holes_of = holes_of;
     }
     if !k.holes.is_empty() && !k.thread_names.is_empty() && !steel {
@@ -924,6 +1010,32 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut CutOut) -> bool {
         form_row(ui, "Thread fit (+ looser)", |ui| enter |= field(ui, &mut k.tm_fit));
         crate::ui_kit::text(ui, tr("cam.cut_out.thread_help"), crate::ui_kit::Text::Note("cut_out_thread_help"));
     }
+    // The openings the cutter leaves a piece in: each is cut round its edge and its piece left,
+    // or milled away. A row says what is done unasked until it is changed by hand.
+    if !k.pieces.is_empty() && !steel {
+        crate::ui_kit::text(ui, tr("Pieces left in openings"), crate::ui_kit::Text::Note("cut_out_pieces"));
+        let listed: Vec<Piece> = k.pieces.iter().take(MAX_HOLE_ROWS).cloned().collect();
+        for (i, piece) in listed.iter().enumerate() {
+            let label = match piece.diameter {
+                Some(across) => format!("Ø{} · X{} Y{}", short(across), short(piece.at[0]), short(piece.at[1])),
+                None => format!("{} · X{} Y{}", piece.name, short(piece.at[0]), short(piece.at[1])),
+            };
+            form_row(ui, &label, |ui| {
+                let labels = [tr("Leave the piece"), tr("Mill away")];
+                let was = usize::from(!k.leaves(piece.at, piece.leave));
+                let mut at = was;
+                combo(ui, &format!("cut_out_piece_{i}"), &labels, &mut at);
+                crate::scenario::publish_handle(&format!("dialog:cut_out:piece:{i}"), ui.min_rect().center());
+                if at != was {
+                    k.set_inside(piece.at, at == 0, piece.leave);
+                }
+            });
+        }
+        if k.pieces.len() > MAX_HOLE_ROWS {
+            let more = format!("+{} {}", k.pieces.len() - MAX_HOLE_ROWS, tr("openings not listed"));
+            crate::ui_kit::text(ui, &more, crate::ui_kit::Text::Note("cut_out_more_pieces"));
+        }
+    }
     // A changed value, or a changed design, makes the last plan another part's.
     let now = planned_for(app, k);
     if k.report_of != now {
@@ -944,8 +1056,11 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut CutOut) -> bool {
         let style = if k.refused { crate::ui_kit::Text::Error(&key) } else { crate::ui_kit::Text::Note(&key) };
         crate::ui_kit::text(ui, line, style);
     }
-    // Steel's notes come after Check and its report: above them they push Check out of a small
-    // window's view.
+    // The notes on pieces and on steel come after Check and its report: above them they push
+    // Check out of a small window's view.
+    if !k.pieces.is_empty() && !steel {
+        crate::ui_kit::text(ui, tr("cam.cut_out.pieces_help"), crate::ui_kit::Text::Note("cut_out_pieces_help"));
+    }
     if steel {
         crate::ui_kit::text(ui, tr("cam.cut_out.steel_help"), crate::ui_kit::Text::Note("cut_out_steel_help"));
         if k.flip {
@@ -1191,6 +1306,119 @@ mod tests {
         assert!(h.app.dialog.as_ref().is_some_and(|d| d.error.as_deref().is_some_and(|e| e.contains("longer cutter"))));
         assert!(!asked.get(), "no file is asked for while the plan is refused");
         assert!(h.app.session.doc.cam.is_empty());
+    }
+
+    /// A plate with a wide round opening and a small one.
+    fn windowed_plate(h: &mut crate::scenario::Harness) {
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [120, 80]})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [40, 40], "radius": 25})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [95, 40], "radius": 8})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+
+    #[test]
+    fn the_dialog_lists_the_pieces_left_in_openings_and_each_is_left_or_milled_as_its_row_says() {
+        let mut h = crate::scenario::Harness::new();
+        windowed_plate(&mut h);
+        h.app.start("cam.cut_out");
+        h.frames(3);
+        edit(&mut h, |k| {
+            k.diameter = "3.175 mm".into();
+            k.flute_length = "17 mm".into();
+            k.thickness = "3 mm".into();
+        });
+        // A 3.175 mm cutter leaves a 43.25 mm piece in the Ø50 opening, which is left unasked, and a
+        // 9.25 mm one in the Ø16 opening, which is milled away unasked.
+        let k = form(&h);
+        let mut listed: Vec<(Option<f64>, [f64; 2], bool)> = k.pieces.iter().map(|piece| (piece.diameter, piece.at, piece.leave)).collect();
+        listed.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+        assert_eq!(listed.len(), 2, "{:?}", k.pieces);
+        assert!(listed[0].0.is_some_and(|d| (d - 50.0).abs() < 1e-9) && listed[0].1 == [40.0, 40.0] && listed[0].2, "{listed:?}");
+        assert!(listed[1].0.is_some_and(|d| (d - 16.0).abs() < 1e-9) && listed[1].1 == [95.0, 40.0] && !listed[1].2, "{listed:?}");
+        assert!(k.inside.is_empty() && k.leaves([40.0, 40.0], true) && !k.leaves([95.0, 40.0], false));
+        // Nothing is asked of the openings until a row is changed.
+        assert!(params(&k).unwrap().get("openings").is_none());
+        // What a plan is asked of the openings: each by its X and what is done inside it, in X order.
+        let asked = |k: &CutOut| -> Vec<(f64, String)> {
+            let mut told: Vec<(f64, String)> = params(k).unwrap()["openings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|o| (o["at"][0].as_f64().unwrap(), o["inside"].as_str().unwrap().to_owned()))
+                .collect();
+            told.sort_by(|a, b| a.0.total_cmp(&b.0));
+            told
+        };
+
+        // Unasked: the wide opening is cut round its edge and the plan says its piece is loose.
+        let minutes = |k: &CutOut| -> f64 {
+            let line = k.report.iter().find(|l| l.contains("min")).unwrap_or_else(|| panic!("no time in {:?}", k.report));
+            line.split_whitespace().find_map(|w| w.parse::<f64>().ok()).unwrap_or_else(|| panic!("no minutes in {line}"))
+        };
+        let loose = |k: &CutOut| k.report.iter().filter(|l| l.contains("cut loose")).count();
+        let design = h.app.session.doc.to_json();
+        h.step(&json!({"click":{"handle":"dialog:cut_out:check"}})).unwrap();
+        h.frames(2);
+        let unasked = form(&h);
+        assert!(!unasked.refused, "{:?}", unasked.report);
+        assert_eq!(loose(&unasked), 1, "{:?}", unasked.report);
+        assert_eq!(h.app.session.doc.to_json(), design, "Check keeps nothing");
+
+        // Told to be milled away, it takes longer and nothing is loose; the last plan is another part's.
+        edit(&mut h, |k| k.set_inside([40.0, 40.0], false, true));
+        let k = form(&h);
+        assert!(k.report.is_empty() && k.inside == [([40_000, 40_000], false)], "{:?}", (&k.report, &k.inside));
+        assert_eq!(asked(&k), [(40.0, "mill".to_string())]);
+        h.step(&json!({"click":{"handle":"dialog:cut_out:check"}})).unwrap();
+        h.frames(2);
+        let milled = form(&h);
+        assert!(!milled.refused && loose(&milled) == 0, "{:?}", milled.report);
+        assert!(minutes(&milled) > minutes(&unasked), "{} then {}", minutes(&unasked), minutes(&milled));
+
+        // The small opening told to leave its piece: left, with the warnings of a small loose piece.
+        edit(&mut h, |k| k.set_inside([95.0, 40.0], true, false));
+        assert_eq!(asked(&form(&h)), [(40.0, "mill".to_string()), (95.0, "leave".to_string())]);
+        h.step(&json!({"click":{"handle":"dialog:cut_out:check"}})).unwrap();
+        h.frames(2);
+        let small = form(&h);
+        assert!(!small.refused && loose(&small) == 1, "{:?}", small.report);
+        assert!(small.report.iter().any(|l| l.contains("Warning") && l.contains("small")), "{:?}", small.report);
+
+        // A row put back to what it does unasked asks nothing of its opening.
+        edit(&mut h, |k| k.set_inside([40.0, 40.0], true, true));
+        assert_eq!(asked(&form(&h)), [(95.0, "leave".to_string())]);
+        edit(&mut h, |k| k.set_inside([40.0, 40.0], false, true));
+
+        // Save keeps both choices with the part, and the dialog opens with them again.
+        let dir = h.dir.clone();
+        h.app.services.pick_save =
+            Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(dir.join("windowed.nc").to_string_lossy().into_owned())))));
+        h.step(&json!({"click":{"handle":"dialog:Save G-code…"}})).unwrap();
+        wait_for_picker(&mut h);
+        assert!(h.app.dialog.is_none());
+        assert!(h.dir.join("windowed.nc").exists());
+        match h.app.session.doc.cam.setups[0].operations.last() {
+            Some(CamOperation::Part { openings, .. }) => {
+                let mut kept: Vec<([f64; 2], Value)> = openings.iter().map(|o| (o.at, json!(o.inside))).collect();
+                kept.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]));
+                assert_eq!(kept, [([40.0, 40.0], json!("mill")), ([95.0, 40.0], json!("leave"))]);
+            }
+            other => panic!("no part operation kept: {other:?}"),
+        }
+        h.app.start("cam.cut_out");
+        h.frames(3);
+        let again = form(&h);
+        let mut told = again.inside.clone();
+        told.sort();
+        assert_eq!(told, [([40_000, 40_000], false), ([95_000, 40_000], true)]);
+        assert!(!again.leaves([40.0, 40.0], true) && again.leaves([95.0, 40.0], false));
+
+        // A cutter too wide to leave a piece in the small opening: its row goes, and so does what was asked of it.
+        edit(&mut h, |k| k.diameter = "8 mm".into());
+        let wide = form(&h);
+        assert_eq!(wide.pieces.len(), 1, "{:?}", wide.pieces);
+        assert_eq!(asked(&wide), [(40.0, "mill".to_string())]);
     }
 
     fn drilled_plate(h: &mut crate::scenario::Harness) {
