@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_cam::router::auto::{PartCut, Pocket, ThreadedHole, Threading, plan_part_threaded, round_holes};
+use solidcraft_cam::router::auto::{Inside, OpeningChoice, PartCut, Pocket, ThreadedHole, Threading, pieces, plan_part_choosing, round_holes};
 use solidcraft_cam::router::feeds::{CutKind, FeedRequest, Material, Tier, recipe};
 use solidcraft_cam::router::solid::{SolidCut, block, plan_solid};
 use solidcraft_cam::router::steel::{Flip, MARGIN as STOCK_MARGIN, SteelCut, Stock, plan_steel};
@@ -16,9 +16,9 @@ use solidcraft_cam::{
     readback,
 };
 use solidcraft_doc::cam::{
-    CamContourParams, CamCut, CamFaceRef, CamGeometry, CamOperation, CamPartFlip, CamPartPocket, CamPartStock, CamPartThread, CamPocketParams,
-    CamSettings, CamSetup, CamSide, CamStockShape, MAX_OPS, MAX_PART_THREADS, MAX_SETUPS, MAX_TOOLS, PolygonRegion, StockBox, WcsOriginMode,
-    default_contour_params, default_cut, default_pocket_params,
+    CamContourParams, CamCut, CamFaceRef, CamGeometry, CamOperation, CamPartFlip, CamPartOpening, CamPartPocket, CamPartStock, CamPartThread,
+    CamPocketParams, CamSettings, CamSetup, CamSide, CamStockShape, MAX_OPS, MAX_PART_OPENINGS, MAX_PART_THREADS, MAX_SETUPS, MAX_TOOLS,
+    PolygonRegion, StockBox, WcsOriginMode, default_contour_params, default_cut, default_pocket_params,
 };
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::project::resolve_face_indices;
@@ -65,10 +65,12 @@ pub static COMMANDS: &[CommandSpec] = &[
          pockets?: [{sketch | faces | outer | regions, depth}] (recesses cut depth deep from the top, before the openings; \
          what is drawn inside one is left standing); \
          threads?: [{at: [x, y], thread}] with thread_mill (a defined thread mill's number, or thread_mill_diameter as cam.cut_out) \
-         and thread_fit? as cam.cut_out; stock?: as cam.cut_out (steel only); \
+         and thread_fit? as cam.cut_out; openings?: [{at: [x, y], inside: leave|mill}] as cam.cut_out; \
+         stock?: as cam.cut_out (steel only); \
          machine?: (default flexihal-router; what the plan is tried on, cam.post names the one it is written for) → \
-         {setup, operation, cuts: [names in cutting order], issues, stock?}. Every opening the tool fits is roughed and \
-         finished, nearest first, then the outside is, at the machine's feeds; the cuts are planned again when posting.",
+         {setup, operation, cuts: [names in cutting order], issues, stock?}. Every opening the tool fits is cut, nearest \
+         first: milled away, or cut round its edge with the piece inside left when that piece would hold a 25.4 mm circle; \
+         then the outside is, at the machine's feeds; the cuts are planned again when posting.",
     ),
     CommandSpec::new("cam.cut_out", "Cut Out Part to G-code", cut_out_cmd).icon("cut").params(
         "sketch?: id or name (default the newest sketch), with profiles?; faces?; or outer/regions; holes?; \
@@ -80,6 +82,10 @@ pub static COMMANDS: &[CommandSpec] = &[
          with thread_mill?: number of a defined thread mill, or thread_mill_diameter with thread_mill_flutes? (default 3) and \
          thread_mill_reach? (default 3 diameters): a single-form 60° thread mill, used or defined as the cutter is; \
          thread_fit? (added to the threads' major diameter, -0.2 to 0.5 mm, default 0: above 0 loosens them); \
+         openings?: [{at: [x, y], inside: leave|mill}] (an opening by a point inside it in the setup's XY, as cam.holes lists \
+         `pieces`: leave cuts it round its edge and leaves the piece inside where it lies, with no tabs, so the plate must be \
+         stuck down under it; mill mills it away whole; an opening not named is left when its piece would hold a 25.4 mm \
+         circle and milled away when not; not for steel); \
          stock?: {kind: blank, allowance? (left on every edge of the part's own shape, default 2 mm)} | {kind: block, size: [x, y] \
          (a rectangle centred on the part)}, either with drilled? (the diameter of the holes drilled first at the centres of round \
          openings) and flip?: {pin_diameter, pins?: [[x, y], [x, y]]} (cut from both sides when the cutter's flutes do not reach \
@@ -106,9 +112,13 @@ pub static COMMANDS: &[CommandSpec] = &[
          first run and says its `stage`; `programs` are those after it, in the order run.",
     ),
     CommandSpec::new("cam.holes", "List Part Holes", holes_cmd).icon("hole").noundo().params(
-        "sketch?: id or name (default the newest sketch), with profiles?; faces?; or outer/regions; holes?; setup?: (default Router) → \
-         {holes: [{name, at: [x, y], diameter}], threads: [names]}: the part's round openings as cam.cut_out names them, their \
-         centres in the setup's XY (mm): the holes a thread can be milled in, and the threads cam.cut_out mills.",
+        "sketch?: id or name (default the newest sketch), with profiles?; faces?; or outer/regions; holes?; setup?: (default Router); \
+         tool_diameter?: a cutter's, with finish_stock? (default 0.2 mm) → \
+         {holes: [{name, at: [x, y], diameter}], threads: [names], pieces?: [{name, at: [x, y], diameter?, leave}]}: the part's \
+         round openings as cam.cut_out names them, their centres in the setup's XY (mm): the holes a thread can be milled in, \
+         and the threads cam.cut_out mills. With a cutter told, `pieces` are the openings it leaves a piece in when it cuts \
+         round their edge, each by a point inside it (its centre when round, with its diameter), and whether cam.cut_out \
+         leaves that piece unasked (`leave`) or mills the opening away.",
     ),
     CommandSpec::new("cam.carve", "Carve Solid to G-code", carve_cmd).icon("cut").noundo().params(
         "body?: name (default the design's only body); \
@@ -455,6 +465,7 @@ fn part_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         threads,
         thread_tool: mill.as_ref().map(|m| m.number),
         thread_fit: expr(p, "thread_fit").unwrap_or_else(|| Expr::new("0 mm")),
+        openings: openings_param(cmd, p)?,
         stock,
     };
     op.validate().map_err(|e| bad(cmd, e.to_string()))?;
@@ -614,6 +625,29 @@ fn threads_param(cmd: &str, p: &Value) -> Result<Vec<CamPartThread>> {
     Ok(out)
 }
 
+/// The openings a part is told what to do with: `openings: [{at: [x, y], inside: leave | mill}]`,
+/// `at` a point inside the opening in the setup's XY.
+fn openings_param(cmd: &str, p: &Value) -> Result<Vec<CamPartOpening>> {
+    let list = match p.get("openings") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(list)) => list,
+        Some(_) => return Err(bad(cmd, "`openings` must be a list of {at: [x, y], inside: leave|mill}")),
+    };
+    if list.len() > MAX_PART_OPENINGS {
+        return Err(bad(cmd, format!("a part has at most {MAX_PART_OPENINGS} openings told what to do")));
+    }
+    let mut out = Vec::with_capacity(list.len());
+    for entry in list {
+        if !entry.is_object() {
+            return Err(bad(cmd, "each of `openings` must be {at: [x, y], inside: leave|mill}"));
+        }
+        let at = entry.get("at").and_then(vec2).ok_or_else(|| bad(cmd, "an opening's `at` must be [x, y], a point inside it (mm)"))?;
+        let inside: Inside = word(cmd, entry, "inside", "leave or mill")?.ok_or_else(|| bad(cmd, "an opening's `inside` must be leave or mill"))?;
+        out.push(CamPartOpening { at: [at.x, at.y], inside });
+    }
+    Ok(out)
+}
+
 /// The thread mill a part's threads are milled with, and whether it is new to the design: a
 /// defined one by number (`thread_mill`), or a single-form one of the size given
 /// (`thread_mill_diameter`, `thread_mill_flutes`, `thread_mill_reach`), which is the design's
@@ -691,6 +725,7 @@ fn plan_op(
         pockets,
         threads,
         thread_fit,
+        openings,
         stock,
         ..
     } = op
@@ -777,7 +812,8 @@ fn plan_op(
             Some(Threading { holes, tool: mill.clone(), fit: eval_len(s, thread_fit, "thread_fit")? })
         }
     };
-    let plan = plan_part_threaded(&regions, &recesses, threading.as_ref(), tool, &cut, machine).map_err(|e| e.to_string())?;
+    let choices: Vec<OpeningChoice> = openings.iter().map(|o| OpeningChoice { at: Vec2::new(o.at[0], o.at[1]), inside: o.inside }).collect();
+    let plan = plan_part_choosing(&regions, &recesses, threading.as_ref(), &choices, tool, &cut, machine).map_err(|e| e.to_string())?;
     Ok(named(plan.operations, plan.issues, None))
 }
 
@@ -1232,6 +1268,7 @@ fn cut_out_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         threads,
         thread_tool: mill.as_ref().map(|m| m.number),
         thread_fit: expr(p, "thread_fit").unwrap_or_else(|| Expr::new("0 mm")),
+        openings: openings_param(cmd, p)?,
         stock,
     };
     op.validate().map_err(|e| bad(cmd, e.to_string()))?;
@@ -1462,7 +1499,8 @@ fn part_geometry(s: &Session, cmd: &str, p: &Value) -> Result<CamGeometry> {
     geometry_param(s, cmd, &source)
 }
 
-/// `cam.holes`: the round openings of a part, where a thread can be milled.
+/// `cam.holes`: the round openings of a part, where a thread can be milled, and with a cutter
+/// told the openings it leaves a piece in.
 fn holes_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "cam.holes";
     let setup_name = str_(p, "setup").map(str::trim).filter(|n| !n.is_empty() && n.len() <= 128).unwrap_or("Router");
@@ -1476,7 +1514,24 @@ fn holes_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let regions = resolve_geometry(s, &setup, &geometry).map_err(|e| bad(cmd, e))?;
     let holes = round_holes(&regions).map_err(|e| bad(cmd, e.to_string()))?;
     let told: Vec<Value> = holes.iter().map(|h| json!({"name": h.name, "at": [h.center.x, h.center.y], "diameter": h.diameter})).collect();
-    Ok(json!({"holes": told, "threads": THREADS.iter().map(|t| t.name).collect::<Vec<_>>()}))
+    let mut out = json!({"holes": told, "threads": THREADS.iter().map(|t| t.name).collect::<Vec<_>>()});
+    // With a cutter told, also the openings it leaves a piece in, and what is done with each unasked.
+    if let Some(diameter) = length_param(s, cmd, p, "tool_diameter")? {
+        let stock = length_param(s, cmd, p, "finish_stock")?.unwrap_or(0.2);
+        let left = pieces(&regions, diameter, stock).map_err(|e| bad(cmd, e.to_string()))?;
+        let told: Vec<Value> = left
+            .iter()
+            .map(|piece| {
+                let mut one = json!({"name": piece.name, "at": [piece.at.x, piece.at.y], "leave": piece.leave});
+                if let Some(across) = piece.diameter {
+                    one["diameter"] = json!(across);
+                }
+                one
+            })
+            .collect();
+        out["pieces"] = json!(told);
+    }
+    Ok(out)
 }
 
 /// A cutter of `kind` from `{prefix}diameter`, `{prefix}flutes` and `{prefix}flute_length`
@@ -2090,11 +2145,12 @@ fn setup_json(setup: &CamSetup) -> Value {
                 "params": params, "cut": cut, "spindle_rpm": spindle_rpm, "coolant": coolant,
             }),
             CamOperation::Part {
-                name, tool, geometry, material, thickness, tier, top, finish_stock, break_through, coolant, hold, pockets, threads, thread_tool, thread_fit, stock,
+                name, tool, geometry, material, thickness, tier, top, finish_stock, break_through, coolant, hold, pockets, threads, thread_tool, thread_fit,
+                openings, stock,
             } => json!({
                 "type": "part", "name": name, "tool": tool, "geometry": geometry, "material": material, "thickness": thickness,
                 "tier": tier, "top": top, "finish_stock": finish_stock, "break_through": break_through, "coolant": coolant, "hold": hold,
-                "pockets": pockets, "threads": threads, "thread_tool": thread_tool, "thread_fit": thread_fit, "stock": stock,
+                "pockets": pockets, "threads": threads, "thread_tool": thread_tool, "thread_fit": thread_fit, "openings": openings, "stock": stock,
             }),
         }).collect::<Vec<_>>(),
     })
@@ -2818,6 +2874,65 @@ mod tests {
         let defined = run(&mut s, "cam.tool.define", json!({"number": 7, "kind": "thread_mill", "diameter": 3.429, "flute_length": 12, "flutes": 3}));
         assert_eq!(defined["tool"]["kind"].as_str(), Some("thread_mill"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_wide_opening_is_cut_out_with_its_piece_left_unless_it_is_told_to_be_milled() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 75}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 57.15}));
+        run(&mut s, "sketch.circle.center", json!({"center": [66, 0], "radius": 3}));
+        let sketch = s.active_sketch.expect("sketch");
+        run(&mut s, "sketch.finish", json!({}));
+        let name = s.doc.feature(sketch).unwrap().name.clone();
+
+        // With the cutter told, cam.holes also lists the opening that cutter leaves a piece in.
+        let listed = run(&mut s, "cam.holes", json!({"sketch": sketch, "tool_diameter": 3.175}));
+        let left = listed["pieces"].as_array().unwrap();
+        assert_eq!(left.len(), 1, "{listed}");
+        assert_eq!(left[0]["leave"].as_bool(), Some(true), "{listed}");
+        assert!((left[0]["diameter"].as_f64().unwrap() - 114.3).abs() < 1e-9, "{listed}");
+        assert!(left[0]["at"][0].as_f64().unwrap().abs() < 1e-9 && left[0]["at"][1].as_f64().unwrap().abs() < 1e-9, "{listed}");
+        assert!(run(&mut s, "cam.holes", json!({"sketch": sketch})).get("pieces").is_none());
+        assert!(s.execute("cam.holes", &json!({"sketch": sketch, "tool_diameter": 0})).is_err());
+
+        // Unasked, the bore is cut round its edge and the plan says its piece is loose.
+        let bore = format!("{name}: {}", left[0]["name"].as_str().unwrap());
+        let ask = json!({"sketch": sketch, "material": "aluminum", "thickness": 1.6, "tool_diameter": 3.175, "dry_run": true});
+        let loose = |out: &Value| {
+            out["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["at"].as_str() == Some(bore.as_str()) && i["message"].as_str().is_some_and(|m| m.contains("no tabs hold it")))
+        };
+        let minutes = |out: &Value| out["readback"]["cut_minutes"].as_f64().unwrap();
+        let cut = run(&mut s, "cam.cut_out", ask.clone());
+        assert!(loose(&cut), "{}", cut["issues"]);
+        assert!(cut["readback"]["within"].as_bool().unwrap());
+        // Told to be milled, it is cleared whole, in several times the cutting.
+        let mut milled = ask.clone();
+        milled["openings"] = json!([{"at": [0, 0], "inside": "mill"}]);
+        let cleared = run(&mut s, "cam.cut_out", milled.clone());
+        assert!(!loose(&cleared), "{}", cleared["issues"]);
+        assert!(minutes(&cleared) > 2.0 * minutes(&cut), "{} min milled, {} min cut out", minutes(&cleared), minutes(&cut));
+        // The choice is kept with the part.
+        milled["dry_run"] = json!(false);
+        run(&mut s, "cam.cut_out", milled);
+        let kept = run(&mut s, "cam.list", json!({}));
+        assert_eq!(kept["setups"][0]["operations"][0]["openings"], json!([{"at": [0.0, 0.0], "inside": "mill"}]), "{kept}");
+
+        // A choice that names no opening, an unknown word or a list that is no list is refused.
+        let mut stale = ask.clone();
+        stale["openings"] = json!([{"at": [70, 70], "inside": "leave"}]);
+        let refused = s.execute("cam.cut_out", &stale).unwrap_err().to_string();
+        assert!(refused.contains("no opening at X 70 Y 70"), "{refused}");
+        for bad in [json!([{"at": [0, 0], "inside": "melt"}]), json!([{"inside": "mill"}]), json!("mill"), json!([7])] {
+            let mut asked = ask.clone();
+            asked["openings"] = bad.clone();
+            assert!(s.execute("cam.cut_out", &asked).is_err(), "{bad}");
+        }
     }
 
     #[test]
