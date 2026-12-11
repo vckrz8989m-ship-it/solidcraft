@@ -561,7 +561,7 @@ fn a_wide_opening_is_cut_round_its_edge_and_its_piece_is_left() {
     let tool = one_flute(3.175);
     let cut = PartCut::new(Material::Aluminum, 1.6);
     let centre = v(0.0, 0.0);
-    assert!(2.0 * 57.15 - 2.0 * (3.175 + 0.2) > LEAVE_OVER);
+    const { assert!(2.0 * 57.15 - 2.0 * (3.175 + 0.2) > LEAVE_OVER) };
     let plan = plan_part(&ring(), &tool, &cut, &m).unwrap();
     let names: Vec<&str> = plan.operations.iter().map(|o| o.name.as_str()).collect();
     assert_eq!(names, ["Opening 1 rough", "Opening 1 finish", "Opening 2 rough", "Opening 2 finish", "Outside rough", "Outside finish"]);

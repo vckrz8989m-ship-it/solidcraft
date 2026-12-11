@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use solidcore_record::{Loop2, Region2, Vec2, Vec3};
-use solidcraft_cam::router::auto::Hold;
+use solidcraft_cam::router::auto::{Hold, Inside};
 use solidcraft_cam::router::feeds::{Material, Tier};
 use solidcraft_cam::{Post, Tool};
 use solidcraft_geom::prelude::*;
@@ -30,6 +30,8 @@ pub const MAX_REGIONS: usize = 256;
 pub const MAX_PART_POCKETS: usize = 32;
 /// Most threads one part operation may keep.
 pub const MAX_PART_THREADS: usize = 500;
+/// Most openings one part operation may tell what to do with their inside.
+pub const MAX_PART_OPENINGS: usize = 2_000;
 
 /// The design's CAM data: tools, setups and optional named posts.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -815,6 +817,11 @@ pub enum CamOperation {
         /// Added to the threads' major diameter: above 0 cuts deeper and loosens them.
         #[serde(default = "zero_mm", skip_serializing_if = "is_zero_mm")]
         thread_fit: Expr,
+        /// Openings told what to do with their inside, each named by a point in it: cut round
+        /// its edge with the piece left, or milled away. One not named is decided by the piece
+        /// it would leave.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        openings: Vec<CamPartOpening>,
         /// What a steel part is cut from. Steel is planned from its stock, in side passes only
         /// (`solidcraft_cam::router::steel`), and has one; no other material does.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -866,6 +873,15 @@ pub struct CamPartThread {
     pub at: [f64; 2],
     /// The thread's name in `solidcraft_cam::router::threads` (`1/4-20`, `M6`).
     pub thread: String,
+}
+
+/// An opening of a part told what to do with its inside: left as a piece or milled away
+/// (`solidcraft_cam::router::auto::Inside`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CamPartOpening {
+    /// A point inside the opening, in the setup's XY (mm).
+    pub at: [f64; 2],
+    pub inside: Inside,
 }
 
 /// Recesses of one depth in a part: the closed shapes of `geometry`, cut `depth` deep from the
@@ -933,7 +949,18 @@ impl CamOperation {
                 check_spindle(*spindle_rpm)?;
             }
             CamOperation::Part {
-                material, thickness, top, finish_stock, break_through, pockets, threads, thread_tool, thread_fit, stock, ..
+                material,
+                thickness,
+                top,
+                finish_stock,
+                break_through,
+                pockets,
+                threads,
+                thread_tool,
+                thread_fit,
+                openings,
+                stock,
+                ..
             } => {
                 match (material.side_cuts_only(), stock) {
                     (true, None) => return Err(DocError::Invalid("a steel part needs its stock told (`stock`): a blank or a block".into())),
@@ -941,6 +968,11 @@ impl CamOperation {
                     (true, Some(stock)) => {
                         if !pockets.is_empty() || !threads.is_empty() {
                             return Err(DocError::Invalid("a steel part has no pockets and no threads: steel is cut in side passes only".into()));
+                        }
+                        if !openings.is_empty() {
+                            return Err(DocError::Invalid(
+                                "a steel part's openings are cleared from holes already there: none is told to be left or milled".into(),
+                            ));
                         }
                         match &stock.shape {
                             CamStockShape::Blank { allowance } => check_expr(allowance, "the stock's allowance")?,
@@ -960,6 +992,12 @@ impl CamOperation {
                         }
                     }
                     (false, None) => {}
+                }
+                if openings.len() > MAX_PART_OPENINGS {
+                    return Err(DocError::Invalid(format!("a part has at most {MAX_PART_OPENINGS} openings told what to do")));
+                }
+                if openings.iter().any(|o| o.at.iter().any(|v| !v.is_finite() || v.abs() > 1.0e6)) {
+                    return Err(DocError::Invalid("an opening must be named by a finite point inside it".into()));
                 }
                 check_expr(thread_fit, "thread_fit")?;
                 if threads.len() > MAX_PART_THREADS {
@@ -1040,7 +1078,10 @@ mod tests {
         );
         assert_eq!(*hold, Hold::Tabs);
         let written = serde_json::to_string(&op).unwrap();
-        assert!(!written.contains("hold") && !written.contains("pockets") && !written.contains("thread"), "{written}");
+        assert!(
+            !written.contains("hold") && !written.contains("pockets") && !written.contains("thread") && !written.contains("openings"),
+            "{written}"
+        );
         // Threads are kept by their hole's centre and their name, with the thread mill and the fit.
         let threaded_text = text.replace(
             r#""thickness":"6 mm""#,
@@ -1062,6 +1103,23 @@ mod tests {
             let broken = serde_json::from_str::<CamOperation>(&threaded_text.replace(from, to));
             assert!(broken.is_err() || broken.is_ok_and(|b| b.validate().is_err()), "{from} to {to}");
         }
+        // Openings told what to do with their inside are kept by a point in each and the word.
+        let told_text = text.replace(
+            r#""thickness":"6 mm""#,
+            r#""thickness":"6 mm","openings":[{"at":[30.0,20.0],"inside":"mill"},{"at":[5.0,5.0],"inside":"leave"}]"#,
+        );
+        let told: CamOperation = serde_json::from_str(&told_text).unwrap();
+        told.validate().unwrap();
+        assert_eq!(serde_json::from_str::<CamOperation>(&serde_json::to_string(&told).unwrap()).unwrap(), told);
+        let CamOperation::Part { openings, .. } = &told else { panic!("not a part") };
+        assert_eq!((openings.len(), openings[0].at, openings[0].inside, openings[1].inside), (2, [30.0, 20.0], Inside::Mill, Inside::Leave));
+        // A part read without them tells none; a point that is no point or an unknown word is refused.
+        let CamOperation::Part { openings, .. } = &op else { panic!("not a part") };
+        assert!(openings.is_empty());
+        for (from, to) in [("30.0", "1e400"), (r#""mill""#, r#""melt""#)] {
+            let broken = serde_json::from_str::<CamOperation>(&told_text.replace(from, to));
+            assert!(broken.is_err() || broken.is_ok_and(|b| b.validate().is_err()), "{from} to {to}");
+        }
         let crowd = CamOperation::Part {
             name: "Plate".into(),
             tool: 1,
@@ -1078,6 +1136,7 @@ mod tests {
             threads: vec![CamPartThread { at: [0.0, 0.0], thread: "M6".into() }; MAX_PART_THREADS + 1],
             thread_tool: Some(2),
             thread_fit: zero_mm(),
+            openings: Vec::new(),
             stock: None,
         };
         assert!(crowd.validate().is_err());
@@ -1110,6 +1169,7 @@ mod tests {
             threads: Vec::new(),
             thread_tool: None,
             thread_fit: zero_mm(),
+            openings: Vec::new(),
             stock: None,
         };
         assert!(blank.validate().is_err());
