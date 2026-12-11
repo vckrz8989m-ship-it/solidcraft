@@ -508,3 +508,46 @@ is now cut out. That is what Mark asked for; `inside: mill` brings the old cut b
 
 Not in this change: tabs on the piece, a screw-down position in the piece, and cutting the pieces'
 slots in a chosen order.
+
+Built and tested (2026-12-11):
+- Build 21 (commit `39bab7db` on `router-layer-050`) is installed on the laptop beside build 20;
+  the Desktop shortcut opens it, and Claude's own SolidCraft connection is set to it (in effect
+  from the Claude app's next start). Which build that connection uses is now one line in
+  `Tools\claude-restart\current-build.txt`.
+- As built, the dialog differs from the text above in three ways:
+  - A piece's row is a choice of two, not a tick: what is done unasked shows until it is changed.
+  - The dialog asks the plan only for rows changed by hand, and only of openings it lists. A choice
+    whose opening has moved or gone is not asked for, and the row shows what is done unasked again
+    (the plan's warning of a loose piece says so too). The commands still stop on a choice that
+    names no opening.
+  - The note that the sheet must be stuck down stands below Check and its report, as steel's do.
+- Tests (GitHub run 48881575362, on `39bab7db`): 31 planner, 11 saved-design and 18 command tests
+  pass, three of the planner's and one of the commands' new. Of the 8 dialog tests 7 pass; the new
+  one failed at its last step, which was the test's mistake: it typed a wider cutter into a dialog
+  opened on the saved part, where the saved cutter is chosen by name and fills the fields again.
+  It picks New cutter first from `b8b1417b` on.
+- In the cloud workspace only type checks and clippy run now (`cargo check`, `cargo clippy`, one
+  job at a time): compiling `solidcore` for a test is killed for memory. A test module is type
+  checked by compiling it into the library for one run (`#[cfg(test)]` and `#[test]` taken off in
+  a copy, then put back).
+- On the laptop, with the installed programs:
+  - Build 21's aluminium demo plate, one-sided steel and flip files (10 files, `steel-check`)
+    equal build 20's line for line: none of them has an opening wide enough to leave a piece.
+  - The exhaust ring (`from-photo\exhaust-ring`, a copy of the design with one sketch of the
+    outline, the 4.5 in bore and the eight 5/32 in holes): `cam.holes` with the 3.175 mm cutter
+    lists the bore as the one piece, left unasked. Cut Out Part unasked: 14.5 minutes, the bore a
+    slot (cutter centre 55.362 mm rough, 55.562 mm finish: a 4.5000 in bore and a 4.234 in piece),
+    the warning of the loose piece, five tabs outside, 1,184 lines. Told `mill`: 47.2 minutes,
+    as build 20 cut it. The program by hand that day was 14.35 minutes; the two differ in the
+    order of the holes and the height of a rapid, not in what is cut.
+  - That program: SolidCraft's read-back within tolerance (0.0015 mm); `gcode_check.py` no error,
+    one warning (a rapid back into a hole just bored); grblHAL's check mode in the simulator
+    refuses no line of 1,184. It starts and ends with `G53 G0 Z-5` and waits 8 s for the spindle
+    by itself.
+  - The window (with settings of its own): the row `Ø114.3 · X0 Y0` under "Pieces left in
+    openings", Check's 14.5 minutes with the slot drawn round the bore; the row set to Mill away
+    through its list, Check's 47.2 minutes with the bore filled with paths.
+- Build 21's closed choice reads "Leave the pi…": its box is a thread row's width. `94ebc28b`
+  shortens the words to "Leave piece" (build 22).
+- Not tested: anything on the machine. No piece has been cut loose: whether tape and glue hold a
+  4 in disc of 1/16 in sheet through the finishing pass round it is the first thing to watch.
