@@ -843,10 +843,6 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut CutOut) -> bool {
                 crate::scenario::publish_handle("dialog:cut_out:pin", ui.min_rect().center());
             });
         }
-        crate::ui_kit::text(ui, tr("cam.cut_out.steel_help"), crate::ui_kit::Text::Note("cut_out_steel_help"));
-        if k.flip {
-            crate::ui_kit::text(ui, tr("cam.cut_out.flip_help"), crate::ui_kit::Text::Note("cut_out_flip_help"));
-        }
     } else {
         form_row(ui, "Hold-down", |ui| {
             let labels: Vec<&str> = HOLDS.iter().map(|h| tr(h.1)).collect();
@@ -947,6 +943,14 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut CutOut) -> bool {
         let key = format!("cut_out_{i}");
         let style = if k.refused { crate::ui_kit::Text::Error(&key) } else { crate::ui_kit::Text::Note(&key) };
         crate::ui_kit::text(ui, line, style);
+    }
+    // Steel's notes come after Check and its report: above them they push Check out of a small
+    // window's view.
+    if steel {
+        crate::ui_kit::text(ui, tr("cam.cut_out.steel_help"), crate::ui_kit::Text::Note("cut_out_steel_help"));
+        if k.flip {
+            crate::ui_kit::text(ui, tr("cam.cut_out.flip_help"), crate::ui_kit::Text::Note("cut_out_flip_help"));
+        }
     }
     crate::ui_kit::text(ui, tr("cam.cut_out.zero_help"), crate::ui_kit::Text::Note("cut_out_zero"));
     enter
