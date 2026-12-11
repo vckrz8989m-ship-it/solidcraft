@@ -1414,8 +1414,12 @@ mod tests {
         assert_eq!(told, [([40_000, 40_000], false), ([95_000, 40_000], true)]);
         assert!(!again.leaves([40.0, 40.0], true) && again.leaves([95.0, 40.0], false));
 
-        // A cutter too wide to leave a piece in the small opening: its row goes, and so does what was asked of it.
-        edit(&mut h, |k| k.diameter = "8 mm".into());
+        // A new cutter too wide to leave a piece in the small opening: its row goes, and so does what was
+        // asked of it. (The cutter saved above is chosen by name and fills the fields until New cutter is.)
+        edit(&mut h, |k| {
+            k.cutter = k.cutters.len();
+            k.diameter = "8 mm".into();
+        });
         let wide = form(&h);
         assert_eq!(wide.pieces.len(), 1, "{:?}", wide.pieces);
         assert_eq!(asked(&wide), [(40.0, "mill".to_string())]);
