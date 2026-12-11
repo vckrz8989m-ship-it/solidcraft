@@ -1021,7 +1021,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut CutOut) -> bool {
                 None => format!("{} · X{} Y{}", piece.name, short(piece.at[0]), short(piece.at[1])),
             };
             form_row(ui, &label, |ui| {
-                let labels = [tr("Leave the piece"), tr("Mill away")];
+                let labels = [tr("Leave piece"), tr("Mill away")];
                 let was = usize::from(!k.leaves(piece.at, piece.leave));
                 let mut at = was;
                 combo(ui, &format!("cut_out_piece_{i}"), &labels, &mut at);
