@@ -547,6 +547,13 @@ Built and tested (2026-12-11):
   - The window (with settings of its own): the row `Ø114.3 · X0 Y0` under "Pieces left in
     openings", Check's 14.5 minutes with the slot drawn round the bore; the row set to Mill away
     through its list, Check's 47.2 minutes with the bore filled with paths.
+- The ring with `hold: none` (Mark sticks the sheet down and wants no tabs; `Exhaust ring-cut-no-tabs.nc`):
+  16.5 minutes, 1,150 lines, read-back within tolerance, `gcode_check.py` no error, the simulator
+  refuses no line; its 18 opening cuts equal the tabbed program's line for line. It is two minutes
+  longer than with tabs: without tabs each depth pass of a closed edge is a ramp-in lap and then a
+  whole lap, so the outside and the bore's slot go round twice a pass (the outside 3,811 mm rough
+  and 951 mm finish, against 3,031 and 562 mm with tabs). A spiral down with one flat lap at the
+  end would about halve those cuts; not built.
 - Build 21's closed choice reads "Leave the pi…": its box is a thread row's width. `94ebc28b`
   shortens the words to "Leave piece" (build 22).
 - Not tested: anything on the machine. No piece has been cut loose: whether tape and glue hold a
