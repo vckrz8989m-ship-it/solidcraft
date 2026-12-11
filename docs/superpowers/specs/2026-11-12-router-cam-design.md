@@ -470,3 +470,41 @@ Built and tested (2026-12-10):
   the machine's acceleration decides whether the chip is the one planned, and is the first thing
   to watch in an air cut. The 0.010 mm chip, the 7% width and the 46° and 70° limits are makers'
   numbers and this trial's measurements, not cuts.
+
+## Pieces left in openings (2026-12-11)
+
+Status: design approved by Mark in chat on 2026-12-11. Plan:
+`docs/superpowers/plans/2026-12-11-leave-the-piece.md`.
+
+Why: the first real part through the photo routine was a 1/16 in aluminium exhaust ring with a
+4.5 in bore. Cut Out Part milled the whole bore into chips: 39 of the program's 47 minutes at
+careful feeds. Mark: "I don't want it to mill the center hole, I'd rather it cut it out and leave
+the center piece, as I will tape or glue the sheet to the spoil board". Cut by hand that day as a
+contour beside the part operation, the bore took 6.5 minutes and the program 14.
+
+What changes:
+
+- An opening is now either **milled away** (as before) or **cut out**: a slot round its edge in
+  depth passes down the ramp, a little off the wall, then the finishing pass, and the piece inside
+  is left where it lies. No tabs hold the piece.
+- Unasked, an opening is cut out when the piece left would hold a 25.4 mm circle
+  (`LEAVE_OVER`), and milled away when it would not: a small loose piece can jam against the
+  cutter, and a small opening is quick to clear.
+- Each opening can be told either way: `openings: [{at: [x, y], inside: leave | mill}]` on
+  `cam.cut_out` and `cam.op.part`, `at` a point inside the opening. A choice that names no
+  opening stops the plan, as a thread on a hole that has moved does. A hole with a thread is
+  always bored whole.
+- Asked to leave a piece where the cutter leaves none, the opening is milled away and the plan
+  says so. Asked to leave a small piece, it is left and the plan warns of it.
+- Every piece left is said in the plan: nothing holds it but what the sheet is stuck down with.
+- `cam.holes` with `tool_diameter` also lists `pieces`: the openings that cutter leaves a piece
+  in, each with a point in it, its diameter when round, and whether it is left unasked.
+- The dialog lists those under "Pieces left in openings", a tick each, with a note that the
+  sheet must be stuck down under them.
+- Steel is unchanged: its openings are cleared from holes already there.
+
+This changes what an older design's part operation does when it is planned again: a large opening
+is now cut out. That is what Mark asked for; `inside: mill` brings the old cut back.
+
+Not in this change: tabs on the piece, a screw-down position in the piece, and cutting the pieces'
+slots in a chosen order.
