@@ -287,8 +287,8 @@ which records the maker's document behind each.
 
 Status: design approved by Mark in chat on 2026-12-10 (the short version: thin side passes only,
 the two stocks, two programs a side for the change of hold-down, the flip on pins in two round
-holes, the upstream clearing as the engine, built in the order below). One-sided steel is build 18;
-see "Built and tested" at the end of this section.
+holes, the upstream clearing as the engine, built in the order below). One-sided steel is build 18
+and the flip is build 20; see "Built and tested" at the end of this section.
 
 Why: Mark wants mild steel parts from the router: plasma-cut blanks cleaned up to size, and parts
 from bought blocks where the plate is thicker than his plasma cuts. The spindle cannot turn below
@@ -446,7 +446,26 @@ Built and tested (2026-12-10):
   - The aluminium demo plate's program is line for line build 17's.
   - The window (`solidcraft.exe`, with settings of its own) shows the steel rows in Cut Out Part
     and Check's report with both programs' times.
-- Not tested: anything on the machine. No steel has been cut and no air cut run. The side passes
+- The flip is build 20 (commit `2424e2f4` on `router-layer-050`), installed beside build 18; the
+  Desktop shortcut opens it. Tests (GitHub run 48682534519): 28 planner, 11 saved-design, 17
+  command and 7 dialog tests pass. On the laptop, with the installed programs:
+  - `solidcraft-cli.exe` writes the five files of a 40 x 30 x 12 mm plate with two Ø10 holes and a
+    Ø8 one from a 46 x 36 block drilled Ø7, on Ø8 pins: `-0-pins` (374 lines, 0.7 minutes in the
+    board), `-1-holes` and `-3-holes-flipped` (16,993 lines and 2.8 minutes each), `-2-outside` and
+    `-4-outside-flipped` (39,621 lines and 9.9 minutes each); 26 minutes of cutting in all, each
+    side 6.5 mm deep. Planning takes 16 seconds.
+  - `gcode_check.py` finds no error in the five; grblHAL's check mode in the simulator refuses
+    no line of them (113,602 lines; run on build 19's files, which build 20's equal line for line).
+  - A part the flutes reach through is cut from one side though the flip is asked, and says so.
+  - Build 20's aluminium and one-sided steel files equal build 18's line for line.
+  - The window shows the flip's rows, Check's report with the five programs' times and where the
+    pins stand, and the paths in the view.
+  - Build 19 was the flip without the dialog change below; it was never installed.
+- The dialog, as built: steel's notes stand below Check and its report (above it they pushed Check
+  out of view: 92 px lower than now in build 18, and out of the dialog test's window with the
+  flip's note). On a 1366 x 768 screen Check is still a row or two below the fold for steel.
+- Not tested: anything on the machine. No steel has been cut and no air cut run. Nothing has been
+  turned over on pins: how well a part comes back to its place is unknown. The side passes
   are short straight moves (0.3 mm on average): whether grblHAL holds 1130 mm/min through them at
   the machine's acceleration decides whether the chip is the one planned, and is the first thing
   to watch in an air cut. The 0.010 mm chip, the 7% width and the 46° and 70° limits are makers'

@@ -80,4 +80,4 @@
 
 ### Task 4: Build, install, check
 
-- [ ] Push to `router-layer-050`; read the tests run and the Windows build; install beside the other builds; run the five files of a thick demo part through `gcode_check.py` and grblHAL's check mode; update the spec's record of what is built and tested; tell Mark what is tested and what is not.
+- [x] Push to `router-layer-050`; read the tests run and the Windows build; install beside the other builds; run the five files of a thick demo part through `gcode_check.py` and grblHAL's check mode; update the spec's record of what is built and tested; tell Mark what is tested and what is not. (Done 2026-12-10: build 20; build 19 failed one dialog test, fixed in `2424e2f4`. The spec has the record.)
