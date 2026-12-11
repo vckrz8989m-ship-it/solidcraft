@@ -3,7 +3,10 @@ use std::f64::consts::PI;
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
-use crate::router::auto::{Hold, PartCut, Planned, Pocket, ThreadedHole, Threading, plan_part, plan_part_threaded, plan_part_with, round_holes};
+use crate::router::auto::{
+    Hold, Inside, LEAVE_OVER, OpeningChoice, PartCut, Planned, Pocket, ThreadedHole, Threading, pieces, plan_part, plan_part_choosing,
+    plan_part_threaded, plan_part_with, round_holes,
+};
 use crate::router::feeds::{CutKind, FeedRequest, Material, Recipe, Tier, chip_thinning, recipe};
 use crate::router::solid::{SolidCut, plan_solid};
 use crate::router::steel::{CLEAR_STOP, Flip, LAP_STOP, MARGIN, OVERLAP, PIN_DEPTH, SKIN, SteelCut, SteelPlan, Stock, TURN, mirrored, plan_steel};
@@ -521,6 +524,163 @@ fn openings_are_cut_nearest_first_and_only_where_the_cutter_fits() {
     let names: Vec<&str> = plan.operations.iter().map(|o| o.name.as_str()).collect();
     assert_eq!(names[..4], ["Part 1 opening 1 rough", "Part 1 opening 1 finish", "Part 2 opening 1 rough", "Part 2 opening 1 finish"]);
     assert_eq!(names[4..], ["Part 1 outside rough", "Part 1 outside finish", "Part 2 outside rough", "Part 2 outside finish"]);
+}
+
+/// A 150 mm disc with a 114.3 mm bore and a 6 mm hole beside it: near enough the exhaust ring
+/// that showed what milling a wide bore to chips costs.
+fn ring() -> [Region2; 1] {
+    [Region2 {
+        outer: Loop2::circle(v(0.0, 0.0), 75.0),
+        holes: vec![Loop2::circle(v(0.0, 0.0), 57.15).reversed(), Loop2::circle(v(66.0, 0.0), 3.0).reversed()],
+    }]
+}
+
+/// How far the cutter travels in `op` while it cuts (mm).
+fn cut_length(op: &Operation) -> f64 {
+    let pts = op.path.points(0.01);
+    pts.windows(2)
+        .filter(|w| w[1].1)
+        .map(|w| ((w[1].0.x - w[0].0.x).powi(2) + (w[1].0.y - w[0].0.y).powi(2) + (w[1].0.z - w[0].0.z).powi(2)).sqrt())
+        .sum()
+}
+
+/// The nearest and the farthest the cutter's centre comes to `centre` while it cuts in `op`,
+/// and how low it goes.
+fn span(op: &Operation, centre: Vec2) -> (f64, f64, f64) {
+    let pts = round(op, centre);
+    (
+        pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min),
+        pts.iter().map(|p| p.0).fold(0.0, f64::max),
+        pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min),
+    )
+}
+
+#[test]
+fn a_wide_opening_is_cut_round_its_edge_and_its_piece_is_left() {
+    let m = machine();
+    let tool = one_flute(3.175);
+    let cut = PartCut::new(Material::Aluminum, 1.6);
+    let centre = v(0.0, 0.0);
+    assert!(2.0 * 57.15 - 2.0 * (3.175 + 0.2) > LEAVE_OVER);
+    let plan = plan_part(&ring(), &tool, &cut, &m).unwrap();
+    let names: Vec<&str> = plan.operations.iter().map(|o| o.name.as_str()).collect();
+    assert_eq!(names, ["Opening 1 rough", "Opening 1 finish", "Opening 2 rough", "Opening 2 finish", "Outside rough", "Outside finish"]);
+    // The bore is a slot round its wall: the cutter's centre stays 0.2 mm off the wall, then
+    // on it, and both cuts go through the plate.
+    let (near, far, low) = span(&plan.operations[0], centre);
+    close(near, 57.15 - 1.5875 - 0.2, 0.01);
+    close(far, 57.15 - 1.5875 - 0.2, 0.01);
+    close(low, -1.8, 1e-6);
+    let (near, far, low) = span(&plan.operations[1], centre);
+    close(near, 57.15 - 1.5875, 0.01);
+    close(far, 57.15 - 1.5875, 0.01);
+    close(low, -1.8, 1e-6);
+    // The slot is cut at the slot's speed, not the clearing's.
+    let slot = recipe(&ask(3.175, 1, CutKind::Slot), &m).unwrap();
+    close(plan.operations[0].spindle_rpm, slot.rpm, 1e-9);
+    // The piece is said to be loose. The small hole beside it is milled away as it was before,
+    // with nothing to say of it.
+    let said: Vec<_> = plan.issues.iter().filter(|i| i.at.as_deref() == Some("Opening 1")).collect();
+    assert_eq!(said.len(), 1, "{:?}", plan.issues);
+    assert!(said[0].severity == Severity::Warning && said[0].message.contains("no tabs hold it"), "{:?}", said);
+    assert!(plan.issues.iter().all(|i| i.at.as_deref() != Some("Opening 2")), "{:?}", plan.issues);
+    let (near, _, _) = span(&plan.operations[2], v(66.0, 0.0));
+    assert!(near < 1.5, "{near}");
+
+    // Told to be milled, the bore is cleared to its middle as it used to be: many times the travel.
+    let milled = plan_part_choosing(&ring(), &[], None, &[OpeningChoice { at: centre, inside: Inside::Mill }], &tool, &cut, &m).unwrap();
+    assert!(milled.issues.iter().all(|i| i.at.as_deref() != Some("Opening 1")), "{:?}", milled.issues);
+    let (near, _, _) = span(&milled.operations[0], centre);
+    assert!(near < 2.0, "{near}");
+    let (left, cleared) = (cut_length(&plan.operations[0]), cut_length(&milled.operations[0]));
+    assert!(cleared > 4.0 * left, "{cleared} mm cleared, {left} mm round the edge");
+
+    // The plan posts for the machine with nothing the machine refuses.
+    let program = Program { name: "ring".into(), operations: plan.operations, ..Program::default() };
+    let text = emit(&program, &m.post().unwrap()).unwrap();
+    assert!(check_text(&text, &m).unwrap().iter().all(|i| i.severity != Severity::Error));
+    assert!(check_program(&program, &m).unwrap().iter().all(|i| i.severity != Severity::Error));
+}
+
+#[test]
+fn an_opening_is_left_or_milled_as_it_is_told_and_what_cannot_be_done_is_said() {
+    let m = machine();
+    let tool = one_flute(3.175);
+    let cut = PartCut::new(Material::Aluminum, 1.6);
+    // A 20 mm hole leaves a 13 mm piece: milled away unasked, left when told, with a warning
+    // of its size. Any point inside the hole names it.
+    let part = plate_with(&[(30.0, 20.0, 10.0)]);
+    let centre = v(30.0, 20.0);
+    let unasked = plan_part(&part, &tool, &cut, &m).unwrap();
+    assert!(span(&unasked.operations[0], centre).0 < 2.0);
+    assert!(unasked.issues.iter().all(|i| i.at.as_deref() != Some("Opening 1")), "{:?}", unasked.issues);
+    let left = plan_part_choosing(&part, &[], None, &[OpeningChoice { at: v(33.0, 22.0), inside: Inside::Leave }], &tool, &cut, &m).unwrap();
+    close(span(&left.operations[0], centre).0, 10.0 - 1.5875 - 0.2, 0.01);
+    let said: Vec<&str> = left.issues.iter().filter(|i| i.at.as_deref() == Some("Opening 1")).map(|i| i.message.as_str()).collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].contains("small") && said[1].contains("no tabs hold it"), "{said:?}");
+
+    // A hole the cutter leaves nothing in is milled away whatever it is told, and the plan says so.
+    let tight = plate_with(&[(30.0, 20.0, 3.3)]);
+    let asked = plan_part_choosing(&tight, &[], None, &[OpeningChoice { at: centre, inside: Inside::Leave }], &tool, &cut, &m).unwrap();
+    assert!(asked.issues.iter().any(|i| i.severity == Severity::Warning && i.message.contains("leaves no piece")), "{:?}", asked.issues);
+    let cuts = |plan: &Planned| plan.operations.iter().map(|o| o.name.clone()).collect::<Vec<_>>();
+    assert_eq!(cuts(&asked), cuts(&plan_part(&tight, &tool, &cut, &m).unwrap()));
+
+    // A choice that names no opening stops the plan: nothing is cut on a guess.
+    let stale = plan_part_choosing(&part, &[], None, &[OpeningChoice { at: v(5.0, 5.0), inside: Inside::Mill }], &tool, &cut, &m).unwrap();
+    assert!(stale.operations.is_empty());
+    assert!(stale.issues.iter().any(|i| i.severity == Severity::Error && i.message.contains("no opening at X 5 Y 5")), "{:?}", stale.issues);
+    // Two choices for one opening, or a point that is no point, are refused.
+    let twice = [OpeningChoice { at: centre, inside: Inside::Mill }, OpeningChoice { at: v(31.0, 21.0), inside: Inside::Leave }];
+    assert!(plan_part_choosing(&part, &[], None, &twice, &tool, &cut, &m).is_err());
+    assert!(plan_part_choosing(&part, &[], None, &[OpeningChoice { at: v(f64::NAN, 0.0), inside: Inside::Mill }], &tool, &cut, &m).is_err());
+
+    // A hole to thread is bored at its thread's size: its inside cannot be left.
+    let drilled = plate_with(&[(45.0, 20.0, 3.175)]);
+    let threading =
+        Threading { holes: vec![ThreadedHole { center: v(45.0, 20.0), thread: find("1/4-20").unwrap() }], tool: thread_mill(4.572, 12.0), fit: 0.0 };
+    let thick = PartCut::new(Material::Aluminum, 6.0);
+    let choice = [OpeningChoice { at: v(45.0, 20.0), inside: Inside::Leave }];
+    let refused = plan_part_choosing(&drilled, &[], Some(&threading), &choice, &tool, &thick, &m).unwrap();
+    assert!(refused.operations.is_empty());
+    assert!(refused.issues.iter().any(|i| i.severity == Severity::Error && i.message.contains("thread")), "{:?}", refused.issues);
+}
+
+#[test]
+fn the_pieces_a_cutter_leaves_are_listed_with_what_is_done_with_them_unasked() {
+    let m = machine();
+    // The ring's bore leaves a piece that is left unasked; its 6 mm hole leaves none.
+    let listed = pieces(&ring(), 3.175, 0.2).unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!((listed[0].name.as_str(), listed[0].leave), ("Opening 1", true));
+    close(listed[0].at.x, 0.0, 1e-9);
+    close(listed[0].at.y, 0.0, 1e-9);
+    close(listed[0].diameter.unwrap(), 114.3, 1e-9);
+    // A 20 mm hole leaves a piece too small to be left unasked.
+    let small = pieces(&plate_with(&[(30.0, 20.0, 10.0), (10.0, 10.0, 3.0)]), 3.175, 0.2).unwrap();
+    assert_eq!(small.len(), 1, "{small:?}");
+    assert_eq!((small[0].name.as_str(), small[0].leave), ("Opening 1", false));
+
+    // An opening that is not round is named by a point inside it, which a plan takes as its name.
+    let windowed = [Region2 {
+        outer: Loop2::polygon(&[v(0.0, 0.0), v(120.0, 0.0), v(120.0, 100.0), v(0.0, 100.0)]),
+        holes: vec![Loop2::polygon(&[v(20.0, 20.0), v(100.0, 20.0), v(100.0, 80.0), v(20.0, 80.0)]).reversed()],
+    }];
+    let window = pieces(&windowed, 6.0, 0.2).unwrap();
+    assert_eq!(window.len(), 1, "{window:?}");
+    assert!(window[0].diameter.is_none() && window[0].leave, "{window:?}");
+    let at = window[0].at;
+    assert!(at.x > 20.0 && at.x < 100.0 && at.y > 20.0 && at.y < 80.0, "{at:?}");
+    let (tool, cut) = (one_flute(6.0), PartCut::new(Material::Aluminum, 3.0));
+    let loose = |plan: &Planned| plan.issues.iter().any(|i| i.message.contains("no tabs hold it"));
+    assert!(loose(&plan_part(&windowed, &tool, &cut, &m).unwrap()));
+    assert!(!loose(&plan_part_choosing(&windowed, &[], None, &[OpeningChoice { at, inside: Inside::Mill }], &tool, &cut, &m).unwrap()));
+
+    // Sizes that are no sizes are errors.
+    assert!(pieces(&ring(), f64::NAN, 0.2).is_err());
+    assert!(pieces(&ring(), 0.0, 0.2).is_err());
+    assert!(pieces(&ring(), 3.175, -1.0).is_err());
 }
 
 #[test]

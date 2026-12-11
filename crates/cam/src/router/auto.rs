@@ -18,6 +18,12 @@
 //! A region lying in an opening of another is the material that opening removes, not a part
 //! of its own (a sketch of a plate with a hole gives both the plate and the hole's disc).
 //!
+//! An opening is milled away whole, or cut round its edge so that the piece inside is left
+//! where it lies ([`Inside`]): the second unasked when that piece would hold a circle of
+//! [`LEAVE_OVER`], since milling a wide opening to chips takes many times as long. A choice
+//! ([`OpeningChoice`]) tells an opening either way. Nothing holds a piece that is left but what
+//! the plate is stuck down with, and the plan says so of each.
+//!
 //! A round opening the cutter does not fit is not cut, but its centre is marked: a shallow
 //! plunge ([`MARK_DEPTH`]) for a drill to start in once the part is off the machine.
 //!
@@ -68,6 +74,46 @@ pub enum Hold {
     /// Nothing is left: screws through the part's openings, tape or vacuum hold it.
     None,
 }
+
+/// The circle the piece inside an opening must hold for the opening to be cut round its edge
+/// unasked, across (mm).
+pub const LEAVE_OVER: f64 = 25.4;
+
+/// What is done with the inside of an opening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Inside {
+    /// The opening is cut round its edge and the piece inside is left where it lies, loose.
+    Leave,
+    /// The opening is milled away whole.
+    Mill,
+}
+
+/// An opening of the part, named by a point inside it, and what is done with its inside.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpeningChoice {
+    pub at: Vec2,
+    pub inside: Inside,
+}
+
+/// An opening a cutter leaves a piece in, as a plan names it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Piece {
+    pub name: String,
+    /// A point inside the opening: its centre when it is round.
+    pub at: Vec2,
+    /// The opening's diameter when it is round.
+    pub diameter: Option<f64>,
+    /// Whether the piece is left unasked: it holds a circle of [`LEAVE_OVER`].
+    pub leave: bool,
+}
+
+/// Said of every piece that is left.
+const LOOSE_PIECE: &str = "the piece inside is cut loose and no tabs hold it: stick the plate down under it as well (tape and glue, or a screw \
+                           through the piece), or have this opening milled away";
+/// Said of a piece that is left because it was asked for, and is small.
+const SMALL_PIECE: &str =
+    "the piece left inside is small, and a small loose piece can jam against the cutter: hold it down, or have this opening milled away";
 
 /// How a part is cut from its plate.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -211,6 +257,21 @@ struct Recess {
     kind: &'static str,
     /// The thread milled in it afterwards, when it is a hole to thread.
     thread: Option<Thread>,
+    /// An opening through the plate whose inside may be left as a piece: not a pocket, not a
+    /// hole to thread.
+    opening: bool,
+    /// What it was told to do with its inside.
+    choice: Option<Inside>,
+}
+
+/// What a slot `slot` wide round the wall of `opening` leaves inside it: whether anything, and
+/// whether a piece that holds a circle of [`LEAVE_OVER`].
+fn piece_in(opening: &Region2, slot: f64) -> Result<(bool, bool)> {
+    let one = std::slice::from_ref(opening);
+    if offset_regions(one, slot, TOLERANCE)?.is_empty() {
+        return Ok((false, false));
+    }
+    Ok((true, !offset_regions(one, slot + 0.5 * LEAVE_OVER, TOLERANCE)?.is_empty()))
 }
 
 /// `recesses` in the order they are cut: each the nearest to the one before it, from `at`,
@@ -314,6 +375,40 @@ pub fn round_holes(regions: &[Region2]) -> Result<Vec<RoundHole>> {
     Ok(out)
 }
 
+/// The openings of the part `regions` draw that a cutter `tool_diameter` across leaves a piece
+/// in, with `finish_stock` left on their walls by the slot round them: named as [`plan_part`]
+/// names them, each with whether its piece is left unasked.
+pub fn pieces(regions: &[Region2], tool_diameter: f64, finish_stock: f64) -> Result<Vec<Piece>> {
+    if !(tool_diameter > 0.0) || !(tool_diameter <= 1000.0) {
+        return invalid("the cutter's diameter must be above 0 and at most 1000 mm");
+    }
+    if !(finish_stock >= 0.0) || !(finish_stock <= 5.0) {
+        return invalid("the stock left for finishing must be 0 to 5 mm");
+    }
+    if regions.iter().map(|r| 1 + r.holes.len()).sum::<usize>() > MAX_LOOPS {
+        return Err(CamError::TooLarge(format!("a part of more than {MAX_LOOPS} outlines and openings")));
+    }
+    let parts = outermost(regions);
+    let mut out = Vec::new();
+    for (i, region) in parts.iter().enumerate() {
+        for (j, hole) in region.holes.iter().enumerate() {
+            let opening = Region2 { outer: hole.ccw(), holes: vec![] };
+            let (piece, large) = piece_in(&opening, tool_diameter + finish_stock)?;
+            if !piece {
+                continue;
+            }
+            let round = full_circle(hole).filter(|(c, r)| c.x.is_finite() && c.y.is_finite() && r.is_finite() && *r > 0.0);
+            out.push(Piece {
+                name: opening_name(parts.len(), i, j),
+                at: round.map_or_else(|| opening.interior_point(), |(c, _)| c),
+                diameter: round.map(|(_, r)| 2.0 * r),
+                leave: large,
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// An opening that is given a thread: which it is, its centre and diameter as drawn, and the
 /// thread.
 struct Tapped {
@@ -354,6 +449,21 @@ pub fn plan_part_threaded(
     regions: &[Region2],
     pockets: &[Pocket],
     threading: Option<&Threading>,
+    tool: &Tool,
+    cut: &PartCut,
+    machine: &MachineProfile,
+) -> Result<Planned> {
+    plan_part_choosing(regions, pockets, threading, &[], tool, cut, machine)
+}
+
+/// [`plan_part_threaded`] with `choices`: each tells the opening its point lies in to be cut
+/// round its edge, its piece left, or milled away. An opening none names is decided by the piece
+/// it would leave ([`LEAVE_OVER`]).
+pub fn plan_part_choosing(
+    regions: &[Region2],
+    pockets: &[Pocket],
+    threading: Option<&Threading>,
+    choices: &[OpeningChoice],
     tool: &Tool,
     cut: &PartCut,
     machine: &MachineProfile,
@@ -497,6 +607,44 @@ pub fn plan_part_threaded(
             }
         }
     }
+    // Each choice must name an opening of the part, by a point inside it.
+    if choices.len() > MAX_LOOPS {
+        return Err(CamError::TooLarge(format!("more than {MAX_LOOPS} openings told what to do")));
+    }
+    let mut chosen: Vec<(usize, usize, Inside)> = Vec::with_capacity(choices.len());
+    for choice in choices {
+        let p = choice.at;
+        if !p.x.is_finite() || !p.y.is_finite() || p.x.abs() > MAX_COORD || p.y.abs() > MAX_COORD {
+            return invalid("an opening must be named by a finite point inside it");
+        }
+        let found = parts.iter().enumerate().find_map(|(i, region)| region.holes.iter().position(|lp| lp.contains(p)).map(|j| (i, j)));
+        let Some((part, hole)) = found else {
+            plan.issues.push(Issue::error(
+                None,
+                format!(
+                    "there is no opening at X {} Y {} to {}: choose the openings again",
+                    mm(p.x),
+                    mm(p.y),
+                    match choice.inside {
+                        Inside::Leave => "leave the piece of",
+                        Inside::Mill => "mill away",
+                    }
+                ),
+            ));
+            return Ok(plan);
+        };
+        if chosen.iter().any(|c| c.0 == part && c.1 == hole) {
+            return invalid(format!("two choices are given for the opening at X {} Y {}", mm(p.x), mm(p.y)));
+        }
+        if choice.inside == Inside::Leave && tapped.iter().any(|h| h.part == part && h.hole == hole) {
+            plan.issues.push(Issue::error(
+                Some(opening_name(parts.len(), part, hole)),
+                "a hole with a thread is bored at the thread's size: its inside cannot be left as a piece",
+            ));
+            return Ok(plan);
+        }
+        chosen.push((part, hole, choice.inside));
+    }
     for r in [&slot, &clear, &finish] {
         for w in &r.warnings {
             if !plan.issues.iter().any(|i| i.message == *w) {
@@ -530,7 +678,7 @@ pub fn plan_part_threaded(
                 plan.issues.push(Issue::warning(Some(name.clone()), "this pocket is not inside the part's outline"));
             }
             let region = Region2 { outer: region.outer.ccw(), holes: region.holes.clone() };
-            wanted.push(Recess { name, region, depth: pocket.depth, kind: "pocket", thread: None });
+            wanted.push(Recess { name, region, depth: pocket.depth, kind: "pocket", thread: None, opening: false, choice: None });
         }
     }
     let mut at = Vec2 { x: 0.0, y: 0.0 };
@@ -548,14 +696,24 @@ pub fn plan_part_threaded(
                     depth: total.max(cut.thickness + h.thread.bored_below()),
                     kind: "opening",
                     thread: Some(h.thread),
+                    opening: false,
+                    choice: None,
                 },
-                None => Recess { name, region: Region2 { outer: hole.ccw(), holes: vec![] }, depth: total, kind: "opening", thread: None },
+                None => Recess {
+                    name,
+                    region: Region2 { outer: hole.ccw(), holes: vec![] },
+                    depth: total,
+                    kind: "opening",
+                    thread: None,
+                    opening: true,
+                    choice: chosen.iter().find(|c| c.0 == i && c.1 == j).map(|c| c.2),
+                },
             };
             openings.push(recess);
         }
     }
     recesses.extend(nearest_first(openings, &mut at));
-    for Recess { name, region, depth, kind, thread } in recesses {
+    for Recess { name, region, depth, kind, thread, opening, choice } in recesses {
         let one = std::slice::from_ref(&region);
         if offset_regions(one, d / 2.0, TOLERANCE)?.is_empty() {
             if let Some(thread) = thread {
@@ -598,6 +756,33 @@ pub fn plan_part_threaded(
             let path = contour(one, tool, &wall(Side::Inside, 0.0), &passes_to(&slot, slot.depth, depth))?;
             add(&mut plan, name, slot.rpm, path, depth)?;
             continue;
+        }
+        // An opening is cut round its edge, and the piece inside left, when it is told to be or
+        // when the piece is large: a slot down the ramp a little off the wall, then the wall.
+        if opening {
+            let (piece, large) = piece_in(&region, d + cut.finish_stock)?;
+            let leave = match choice {
+                Some(Inside::Leave) => piece,
+                Some(Inside::Mill) => false,
+                None => large,
+            };
+            if choice == Some(Inside::Leave) && !piece {
+                plan.issues.push(Issue::warning(
+                    Some(name.clone()),
+                    format!("the {} mm cutter leaves no piece inside this opening: it is milled away", mm(d)),
+                ));
+            }
+            if leave {
+                if !large {
+                    plan.issues.push(Issue::warning(Some(name.clone()), SMALL_PIECE));
+                }
+                plan.issues.push(Issue::warning(Some(name.clone()), LOOSE_PIECE));
+                let rough = contour(one, tool, &wall(Side::Inside, cut.finish_stock), &passes_to(&slot, slot.depth, depth))?;
+                add(&mut plan, format!("{name} rough"), slot.rpm, rough, depth)?;
+                let done = contour(one, tool, &wall(Side::Inside, 0.0), &passes_to(&finish, finish.depth, depth))?;
+                add(&mut plan, format!("{name} finish"), finish.rpm, done, depth)?;
+                continue;
+            }
         }
         let params = PocketParams {
             stepover: clear.width.min(d),
