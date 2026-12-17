@@ -598,3 +598,33 @@ Design:
   cutter, the ring's 5/32 in holes).
 
 Not in this change: an overlap past the join of the flat lap, and spiral passes over tabs.
+
+### Built and tested (2026-12-16)
+
+Commit `7d729ff65`, installed on the laptop as build `0.50.0-router.23` (it also carries
+`94ebc28b5`, the "Leave piece" label). Nothing has been cut on the machine.
+
+- GitHub, on `7d729ff65`: "Router planner quick" (planner tests and clippy for all targets),
+  "Router CAM tests" (planner, saved design, command and dialog tests) and "Router CAM Windows
+  build" all succeeded. GitHub had switched Actions off on the fork again; Mark had it switched
+  back on from the Actions tab.
+- Locally before the push: the 34 router planner tests, clippy with `-D warnings`, rustfmt.
+- Download: the artifact's SHA-256 matched GitHub's digest; the portable zip's SHA-256 was checked
+  again on the laptop before it was unpacked.
+- Unchanged work: `steel_check.py` (aluminium with tabs, steel plate, steel with tabs refused,
+  thick steel flipped) gives ten programs that are line for line build 21's.
+- The exhaust ring with `hold: none`, on a fresh copy of the design, written beside the old
+  program as `Exhaust ring-cut-no-tabs-spiral.nc` (the build 21 program is kept untouched):
+  1,072 lines against 1,150, 10.6 minutes against 16.5, cut length 5,666 mm against 8,894 mm.
+  Four operations changed (Opening 1 rough and finish, Outside rough and finish); the sixteen
+  hole operations are the same length and line count. Opening 1 rough is now four laps going down
+  0.447 mm a lap and one flat lap at -1.787 mm. Read-back within 0.0015 mm of the plan, extents
+  the same (cutter centre 74.812 mm from zero), bore 4.5000 in, `gcode_check.py` 0 errors and
+  1 warning (the rapid into a slot already cut, as before), grblHAL simulator check mode 0 of
+  1,072 lines refused.
+- The real window of build 23: the "Pieces left in openings" row reads "Leave piece" in full.
+- `gcode_check.py` reports an X and Y work range of 152.8 mm for both ring programs, old and
+  new: it bounds arcs loosely. The true range is 74.8 mm.
+
+Not tested: a cut on the machine; the spiral on a part with more than one opening left; chip
+clearing in a slot that is now cut one lap a level (the old program took two).
