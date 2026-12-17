@@ -9,6 +9,7 @@ use crate::router::auto::{
 };
 use crate::router::feeds::{CutKind, FeedRequest, Material, Recipe, Tier, chip_thinning, recipe};
 use crate::router::solid::{SolidCut, plan_solid};
+use crate::router::spiral::spiral;
 use crate::router::steel::{CLEAR_STOP, Flip, LAP_STOP, MARGIN, OVERLAP, PIN_DEPTH, SKIN, SteelCut, SteelPlan, Stock, TURN, mirrored, plan_steel};
 use crate::router::threads::{THREADS, find, thread_feed};
 use crate::router::{MachineProfile, Severity, check_program, check_text, check_travel};
@@ -681,6 +682,157 @@ fn the_pieces_a_cutter_leaves_are_listed_with_what_is_done_with_them_unasked() {
     assert!(pieces(&ring(), f64::NAN, 0.2).is_err());
     assert!(pieces(&ring(), 0.0, 0.2).is_err());
     assert!(pieces(&ring(), 3.175, -1.0).is_err());
+}
+
+/// What a wall pass does in the cut: how far it goes round (seen from above), how far of that
+/// at `bottom`, whether it ever comes up, and how deep it is after going `after` round.
+fn laps(path: &Toolpath, bottom: f64, after: f64) -> (f64, f64, bool, f64) {
+    let pts = path.points(0.001);
+    let (mut all, mut flat, mut rises, mut then) = (0.0, 0.0, false, f64::NAN);
+    for w in pts.windows(2).filter(|w| w[1].1) {
+        let (a, b) = (w[0].0, w[1].0);
+        let d = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+        if all < after && all + d >= after {
+            then = a.z + (b.z - a.z) * (after - all) / d;
+        }
+        all += d;
+        if (a.z - bottom).abs() < 1e-6 && (b.z - bottom).abs() < 1e-6 {
+            flat += d;
+        }
+        rises |= b.z > a.z + 1e-9;
+    }
+    (all, flat, rises, then)
+}
+
+fn wall_cut(bottom: f64, stepdown: f64) -> Cut {
+    Cut { heights: Heights { clearance: 5.0, retract: 1.0, top: 0.0, bottom }, feeds: Feeds { cut: 900.0, plunge: 300.0 }, stepdown }
+}
+
+#[test]
+fn a_closed_wall_without_tabs_sinks_a_stepdown_a_lap_and_ends_with_one_flat_lap() {
+    let tool = one_flute(6.0);
+    let hole = [Region2 { outer: Loop2::circle(v(0.0, 0.0), 30.0), holes: vec![] }];
+    let wall = ContourParams { side: Side::Inside, climb: true, stock_to_leave: 0.2, tolerance: 0.005, ramp_angle: 3f64.to_radians() };
+    let lap = 2.0 * PI * (30.0 - 3.0 - 0.2);
+
+    // Four depth passes of 1.5 mm: four laps going down and one flat one, where a contour goes
+    // round twice for each pass.
+    let path = spiral(&hole, &tool, &wall, &wall_cut(-6.0, 1.5)).unwrap().expect("an edge this long spirals");
+    let (all, flat, rises, after_one) = laps(&path, -6.0, lap);
+    close(all, 5.0 * lap, 0.1);
+    close(flat, lap, 0.1);
+    assert!(!rises);
+    // A lap down it is a stepdown deep, never more below the lap before.
+    close(after_one, -1.5, 0.01);
+    let old = contour(&hole, &tool, &wall, &wall_cut(-6.0, 1.5)).unwrap();
+    close(laps(&old, -6.0, lap).0, 8.0 * lap, 0.5);
+    // The same wall: the cutter's centre a radius and the stock off it, the same way round, at
+    // the cut feed (a spiral never goes down faster than the plunge feed), and to the bottom.
+    let radii: Vec<f64> = path.points(0.001).iter().filter(|q| q.1).map(|q| (q.0.x.powi(2) + q.0.y.powi(2)).sqrt()).collect();
+    assert!(radii.iter().all(|r| (r - 26.8).abs() < 0.002), "{:?}", radii.iter().fold((f64::INFINITY, 0.0f64), |m, r| (m.0.min(*r), m.1.max(*r))));
+    let turn = |t: &Toolpath| t.moves.iter().find_map(|m| if let Move::Arc { ccw, .. } = m { Some(*ccw) } else { None });
+    assert_eq!(turn(&path), turn(&old));
+    assert!(path.moves.iter().all(|m| if let Move::Arc { feed, .. } = m { *feed == 900.0 } else { true }));
+    let lowest = |t: &Toolpath| t.points(0.01).iter().map(|q| q.0.z).fold(f64::INFINITY, f64::min);
+    close(lowest(&path), -6.0, 1e-9);
+    close(lowest(&old), -6.0, 1e-9);
+
+    // In one pass (a finishing pass): down the ramp, then one lap from where it reached the
+    // bottom. Every point of the edge is passed at the bottom, in one lap and the ramp's length.
+    let ramp = 6.0 / 3f64.to_radians().tan();
+    let path = spiral(&hole, &tool, &wall, &wall_cut(-6.0, 6.0)).unwrap().expect("the ramp fits the edge");
+    let (all, flat, rises, _) = laps(&path, -6.0, lap);
+    close(all, lap + ramp, 0.1);
+    close(flat, lap, 0.1);
+    assert!(!rises);
+    close(laps(&contour(&hole, &tool, &wall, &wall_cut(-6.0, 6.0)).unwrap(), -6.0, lap).0, 2.0 * lap, 0.2);
+
+    // Round the outside of a plate, lines and corners: the same count of laps.
+    let plate = [Region2 { outer: Loop2::polygon(&[v(0.0, 0.0), v(60.0, 0.0), v(60.0, 40.0), v(0.0, 40.0)]), holes: vec![] }];
+    let round_it = ContourParams { side: Side::Outside, stock_to_leave: 0.0, ..wall };
+    let lap = 200.0 + 2.0 * PI * 3.0;
+    let path = spiral(&plate, &tool, &round_it, &wall_cut(-6.0, 1.5)).unwrap().expect("the outside spirals");
+    let (all, flat, rises, after_one) = laps(&path, -6.0, lap);
+    close(all, 5.0 * lap, 0.1);
+    close(flat, lap, 0.1);
+    close(after_one, -1.5, 0.01);
+    assert!(!rises);
+    assert_eq!(turn(&path), turn(&contour(&plate, &tool, &round_it, &wall_cut(-6.0, 1.5)).unwrap()));
+}
+
+#[test]
+fn an_edge_too_short_to_spiral_keeps_its_old_passes_and_bad_values_are_errors() {
+    let tool = one_flute(6.0);
+    let wall = ContourParams { side: Side::Inside, climb: true, stock_to_leave: 0.2, tolerance: 0.005, ramp_angle: 3f64.to_radians() };
+    let long = [Region2 { outer: Loop2::circle(v(0.0, 0.0), 30.0), holes: vec![] }];
+    // A 5 mm lap: a stepdown a lap would be far steeper than the ramp, and the ramp of one pass
+    // is longer than the lap.
+    let short = [Region2 { outer: Loop2::circle(v(0.0, 0.0), 4.0), holes: vec![] }];
+    assert!(spiral(&short, &tool, &wall, &wall_cut(-6.0, 1.5)).unwrap().is_none());
+    assert!(spiral(&short, &tool, &wall, &wall_cut(-6.0, 6.0)).unwrap().is_none());
+    assert!(contour(&short, &tool, &wall, &wall_cut(-6.0, 1.5)).is_ok());
+    // No ramp angle, the line itself, two walls at once, a region with an opening in it, and a
+    // cutter that does not fit: not for the spiral.
+    assert!(spiral(&long, &tool, &ContourParams { ramp_angle: 0.0, ..wall }, &wall_cut(-6.0, 1.5)).unwrap().is_none());
+    assert!(spiral(&long, &tool, &ContourParams { side: Side::On, ..wall }, &wall_cut(-6.0, 1.5)).unwrap().is_none());
+    let two = [long[0].clone(), Region2 { outer: Loop2::circle(v(100.0, 0.0), 30.0), holes: vec![] }];
+    assert!(spiral(&two, &tool, &wall, &wall_cut(-6.0, 1.5)).unwrap().is_none());
+    let holed = [Region2 { outer: Loop2::circle(v(0.0, 0.0), 30.0), holes: vec![Loop2::circle(v(0.0, 0.0), 10.0).reversed()] }];
+    assert!(spiral(&holed, &tool, &wall, &wall_cut(-6.0, 1.5)).unwrap().is_none());
+    let tight = [Region2 { outer: Loop2::circle(v(0.0, 0.0), 2.0), holes: vec![] }];
+    assert!(spiral(&tight, &tool, &wall, &wall_cut(-6.0, 1.5)).unwrap().is_none());
+    // Values no cut can have are errors, as they are to a contour.
+    for bad in [wall_cut(-6.0, 0.0), wall_cut(-6.0, f64::NAN), wall_cut(f64::NAN, 1.5), wall_cut(6.0, 1.5)] {
+        assert!(spiral(&long, &tool, &wall, &bad).is_err(), "{bad:?}");
+    }
+    for bad in [
+        ContourParams { stock_to_leave: f64::NAN, ..wall },
+        ContourParams { stock_to_leave: -1.0, ..wall },
+        ContourParams { ramp_angle: 2.0, ..wall },
+    ] {
+        assert!(spiral(&long, &tool, &bad, &wall_cut(-6.0, 1.5)).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn a_part_without_tabs_and_a_piece_left_are_cut_in_spirals_and_tabs_are_cut_as_before() {
+    let m = machine();
+    let tool = one_flute(3.175);
+    let mut cut = PartCut::new(Material::Aluminum, 1.6);
+    cut.hold = Hold::None;
+    let plan = plan_part(&ring(), &tool, &cut, &m).unwrap();
+    let named = |plan: &Planned, name: &str| plan.operations.iter().find(|o| o.name == name).unwrap_or_else(|| panic!("no {name}")).path.clone();
+    let ramp = 1.8 / cut.ramp_angle.tan();
+    for (rough, finish, edge) in [("Opening 1 rough", "Opening 1 finish", 57.15 - 1.5875), ("Outside rough", "Outside finish", 75.0 + 1.5875)] {
+        // Roughing 0.2 mm off the wall: a whole number of laps going down, two or more, and one
+        // flat lap; nothing comes up.
+        let off = if edge < 60.0 { edge - 0.2 } else { edge + 0.2 };
+        let lap = 2.0 * PI * off;
+        let (all, flat, rises, _) = laps(&named(&plan, rough), -1.8, lap);
+        let down = all / lap - 1.0;
+        assert!(down > 1.5 && (down - down.round()).abs() < 0.01, "{rough}: {down} laps going down");
+        close(flat, lap, 0.2);
+        assert!(!rises, "{rough}");
+        // Finishing on the wall in one pass: the ramp and one lap.
+        let lap = 2.0 * PI * edge;
+        let (all, flat, rises, _) = laps(&named(&plan, finish), -1.8, lap);
+        close(all, lap + ramp, 0.2);
+        close(flat, lap, 0.2);
+        assert!(!rises, "{finish}");
+    }
+    // The small hole beside the bore is too short an edge: its wall is cut as it was.
+    let lap = 2.0 * PI * (3.0 - 1.5875);
+    assert!(laps(&named(&plan, "Opening 2 finish"), -1.8, lap).0 > 2.0 * lap);
+    // With tabs the outside rises over them, as before; the bore's slot spirals all the same.
+    cut.hold = Hold::Tabs;
+    let tabbed = plan_part(&ring(), &tool, &cut, &m).unwrap();
+    assert!(laps(&named(&tabbed, "Outside finish"), -1.8, lap).2);
+    assert_eq!(named(&tabbed, "Opening 1 rough"), named(&plan, "Opening 1 rough"));
+    // The spirals post for the machine with nothing it refuses.
+    let program = Program { name: "ring".into(), operations: plan.operations, ..Program::default() };
+    let text = emit(&program, &m.post().unwrap()).unwrap();
+    assert!(check_text(&text, &m).unwrap().iter().all(|i| i.severity != Severity::Error));
+    assert!(check_program(&program, &m).unwrap().iter().all(|i| i.severity != Severity::Error));
 }
 
 #[test]

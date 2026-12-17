@@ -558,3 +558,43 @@ Built and tested (2026-12-11):
   shortens the words to "Leave piece" (build 22).
 - Not tested: anything on the machine. No piece has been cut loose: whether tape and glue hold a
   4 in disc of 1/16 in sheet through the finishing pass round it is the first thing to watch.
+
+## Closed edges spiral down (2026-12-16)
+
+Mark, 2026-12-11, after the ring without tabs came out two minutes longer than with them: "I'd
+like to do that" (make closed edges spiral down), to be built on 2026-12-16.
+
+What was wrong: a closed wall pass without tabs went round twice per depth pass (down a 3 degree
+ramp and on round to its start, then a whole lap at that depth), and a finishing pass did the
+same at full depth. On the ring that is 8 roughing laps and 2 finishing laps of the bore's slot,
+and the same of the outside.
+
+Approaches:
+1. A new entry kind in the general contour operation (`Entry` in `leads.rs`). It is upstream's
+   code and its saved form: a format change and a merge burden for a router-only wish.
+2. The general ramp with a very shallow angle and one depth pass. `ramp_loop` already goes round
+   as often as a ramp takes, but it splits the piece its ramp ends in, and a ramp that ends on a
+   piece's end would leave an arc too short to write.
+3. A routine of the router's own (`router/spiral.rs`) that walks the offset loop itself.
+Chosen: 3. It touches no upstream file and no saved design.
+
+Design:
+- `spiral(regions, tool, params, cut)` cuts each offset loop of a closed wall from its start:
+  down steadily over a run, then one flat lap at the bottom from where the bottom was reached.
+- With more than one depth pass the run is one lap per pass, so the cutter is never more than a
+  stepdown deeper than the lap before: the same depth of cut as before. It ends where it began.
+- With one depth pass (a finishing pass, or a thin sheet) the run is the depth at the ramp
+  angle, and the flat lap ends where the ramp ended: one lap and the ramp's length.
+- It is not used, and the old passes are (`contour`), when: the spiral would be steeper than the
+  ramp angle (a short edge), the ramp is longer than the loop, the ramp angle is 0, the side is
+  on the line, or the regions give more loops than one for a region.
+- Same wall: the same offset (cutter radius and the stock to leave), the same way round (climb),
+  the same top and bottom, the same feeds (a move that goes down is slowed only where it would go
+  down faster than the plunge feed, which a spiral never does).
+- Used for: an opening cut round its edge with its piece left (rough and finish), an outside
+  with `hold: none` or with no room for tabs (rough and finish), and the wall finish of a
+  milled-away opening. Not for tabbed outsides, pocket clearing, threads, steel or Carve Solid.
+- Small holes keep their old passes by the rule above (the demo plate's Ø12 hole with a 6 mm
+  cutter, the ring's 5/32 in holes).
+
+Not in this change: an overlap past the join of the flat lap, and spiral passes over tabs.

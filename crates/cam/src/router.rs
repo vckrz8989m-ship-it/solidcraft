@@ -14,6 +14,7 @@ use crate::{CamError, Move, Post, Program, Result, SafeRetract, invalid};
 pub mod auto;
 pub mod feeds;
 pub mod solid;
+pub(crate) mod spiral;
 pub mod steel;
 pub mod threads;
 

@@ -41,6 +41,7 @@ use solidcraft_geom::prelude::*;
 
 use crate::helical::{CHIP_ROOM_RATIO, ThreadParams, thread_mill};
 use crate::router::feeds::{CutKind, FeedRequest, Material, Recipe, Tier, recipe};
+use crate::router::spiral::spiral;
 use crate::router::threads::{FIT_RANGE, Thread, mm, thread_feed};
 use crate::router::{Issue, MachineProfile};
 use crate::{
@@ -229,6 +230,15 @@ fn tabs_for(outline: &Loop2, tool: &Tool, material: Material, total: f64) -> Tab
         width: tool.diameter.max(5.0),
         height: f64::min(if metal { 1.0 } else { 2.0 }, 0.5 * total),
         ramp_angle: 30.0f64.to_radians(),
+    }
+}
+
+/// A closed wall with no tabs on it: sinking steadily round it where the edge is long enough
+/// for that ([`spiral`]), else in [`contour`]'s passes, a ramp and a lap for each.
+fn walled(regions: &[Region2], tool: &Tool, params: &ContourParams, cut: &Cut) -> Result<Toolpath> {
+    match spiral(regions, tool, params, cut)? {
+        Some(path) => Ok(path),
+        None => contour(regions, tool, params, cut),
     }
 }
 
@@ -753,7 +763,7 @@ pub fn plan_part_choosing(
         }
         if offset_regions(one, d / 2.0 + cut.finish_stock, TOLERANCE)?.is_empty() {
             // No room to rough and finish: the wall is cut in depth passes as a slot is.
-            let path = contour(one, tool, &wall(Side::Inside, 0.0), &passes_to(&slot, slot.depth, depth))?;
+            let path = walled(one, tool, &wall(Side::Inside, 0.0), &passes_to(&slot, slot.depth, depth))?;
             add(&mut plan, name, slot.rpm, path, depth)?;
             continue;
         }
@@ -777,9 +787,9 @@ pub fn plan_part_choosing(
                     plan.issues.push(Issue::warning(Some(name.clone()), SMALL_PIECE));
                 }
                 plan.issues.push(Issue::warning(Some(name.clone()), LOOSE_PIECE));
-                let rough = contour(one, tool, &wall(Side::Inside, cut.finish_stock), &passes_to(&slot, slot.depth, depth))?;
+                let rough = walled(one, tool, &wall(Side::Inside, cut.finish_stock), &passes_to(&slot, slot.depth, depth))?;
                 add(&mut plan, format!("{name} rough"), slot.rpm, rough, depth)?;
-                let done = contour(one, tool, &wall(Side::Inside, 0.0), &passes_to(&finish, finish.depth, depth))?;
+                let done = walled(one, tool, &wall(Side::Inside, 0.0), &passes_to(&finish, finish.depth, depth))?;
                 add(&mut plan, format!("{name} finish"), finish.rpm, done, depth)?;
                 continue;
             }
@@ -793,7 +803,7 @@ pub fn plan_part_choosing(
         };
         let rough = pocket(one, tool, &params, &passes_to(&clear, clear.depth, depth))?;
         add(&mut plan, format!("{name} rough"), clear.rpm, rough, depth)?;
-        let done = contour(one, tool, &wall(Side::Inside, 0.0), &passes_to(&finish, finish.depth, depth))?;
+        let done = walled(one, tool, &wall(Side::Inside, 0.0), &passes_to(&finish, finish.depth, depth))?;
         add(&mut plan, format!("{name} finish"), finish.rpm, done, depth)?;
     }
 
@@ -805,8 +815,16 @@ pub fn plan_part_choosing(
         let both = |tabs: Option<Tabs>| -> Result<(crate::Toolpath, crate::Toolpath)> {
             let opts = ContourOptions { tabs, ..ContourOptions::default() };
             let never = |_: Vec2, _: Vec2, _: f64| false;
-            let rough = contour_with(&outline, tool, &wall(Side::Outside, cut.finish_stock), &opts, &passes(&slot, slot.depth), &never)?;
-            let done = contour_with(&outline, tool, &wall(Side::Outside, 0.0), &opts, &passes(&finish, finish.depth), &never)?;
+            let (out, fin) = (wall(Side::Outside, cut.finish_stock), wall(Side::Outside, 0.0));
+            if tabs.is_none() {
+                // Nothing to rise over: round and down as an opening's edge is.
+                return Ok((
+                    walled(&outline, tool, &out, &passes(&slot, slot.depth))?,
+                    walled(&outline, tool, &fin, &passes(&finish, finish.depth))?,
+                ));
+            }
+            let rough = contour_with(&outline, tool, &out, &opts, &passes(&slot, slot.depth), &never)?;
+            let done = contour_with(&outline, tool, &fin, &opts, &passes(&finish, finish.depth), &never)?;
             Ok((rough, done))
         };
         let (rough, done) = match cut.hold {
